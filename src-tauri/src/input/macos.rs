@@ -4,7 +4,7 @@
 //! go to its own key window instead, which the local monitor sees (tao sets acceptsMouseMovedEvents on
 //! every window it creates). Mouse-only global monitors need no permission.
 
-use super::{over_desktop, DesktopPointer, MoveThrottle, EVENT};
+use super::{deliver, live_now, over_desktop, DesktopPointer, MoveThrottle, PointerGate};
 use crate::screens::{self, Placed};
 use crate::{diag, main_thread};
 use block2::RcBlock;
@@ -20,7 +20,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::Instant;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 /// Kept so `stop()` (which takes no handle) can reach the main thread.
 static APP: Mutex<Option<AppHandle>> = Mutex::new(None);
@@ -40,9 +40,9 @@ const POLL_INTERVAL: f64 = 1.0 / 60.0;
 
 /// The poll runs only while a background listens, our app is active and no window is key: then AppKit
 /// delivers mouse moves to neither monitor. In every other state the monitors cover it for free.
-/// A background that is hidden (paused, covered) has nothing to react, so it does not poll either.
-pub(crate) fn should_poll(bg_open: bool, bg_visible: bool, active: bool, has_key: bool) -> bool {
-    bg_open && bg_visible && active && !has_key
+/// While nothing could react (`live` false: paused, or every background covered) it does not poll either.
+pub(crate) fn should_poll(bg_open: bool, live: bool, active: bool, has_key: bool) -> bool {
+    bg_open && live && active && !has_key
 }
 
 /// `x = mon.x + (pt.x − screen.minX) × scale`, `y = mon.y + (screen.maxY − pt.y) × scale`, using the
@@ -93,10 +93,11 @@ fn window_layer(number: isize) -> Option<i64> {
 }
 
 /// State shared by the global and the local monitor. One event reaches only one of them, and both run
-/// on the main thread, so the throttle, the hit-window cache and the diag counter are common to both.
+/// on the main thread, so the throttle, the gate, the hit-window cache and the diag counter are common to both.
 struct PointerState {
     app: AppHandle,
     throttle: RefCell<MoveThrottle>,
+    gate: RefCell<PointerGate>,
     // Window under the cursor and whether it sits below normal windows; looked up again only when it changes.
     hit_window: Cell<isize>,
     under_below_normal: Cell<bool>,
@@ -107,7 +108,10 @@ struct PointerState {
 
 impl PointerState {
     fn new(app: AppHandle) -> Self {
-        Self { app, throttle: RefCell::new(MoveThrottle::default()), hit_window: Cell::new(-1), under_below_normal: Cell::new(false), last_poll: Cell::new(None), logged: Cell::new(0) }
+        Self {
+            app, throttle: RefCell::new(MoveThrottle::default()), gate: RefCell::new(PointerGate::default()),
+            hit_window: Cell::new(-1), under_below_normal: Cell::new(false), last_poll: Cell::new(None), logged: Cell::new(0),
+        }
     }
 
     /// `source` is "global" (events for other apps) or "local" (events for our own windows), for the diag line.
@@ -129,6 +133,8 @@ impl PointerState {
     }
 
     fn send(&self, pt: NSPoint, down: bool, source: &str) {
+        // Paused or every background hidden: no lookup, nothing sent.
+        if !live_now() { return; }
         let Some(mtm) = MainThreadMarker::new() else { return };
         let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(pt, 0, mtm);
         if number != self.hit_window.get() {
@@ -140,11 +146,12 @@ impl PointerState {
         // Same rounding as the click-through thread, so both agree on which region the cursor is in.
         let over_hit_rect = crate::clickthrough::over_any(x.round() as i32, y.round() as i32);
         let p = DesktopPointer { x, y, down, over_desktop: over_desktop(self.under_below_normal.get(), over_hit_rect) };
+        if !self.gate.borrow_mut().admit(p.over_desktop) { return; }
         if self.logged.get() < 5 {
             self.logged.set(self.logged.get() + 1);
             diag::log(format!("desktop-pointer[{source}] {p:?} (pt {:.1},{:.1} window {number})", pt.x, pt.y));
         }
-        let _ = self.app.emit(EVENT, p);
+        deliver(&self.app, p);
     }
 }
 
@@ -165,14 +172,14 @@ fn local_handler(state: Rc<PointerState>) -> RcBlock<dyn Fn(NonNull<NSEvent>) ->
     })
 }
 
-/// Starts or stops the poll timer to match `should_poll`. Main thread only; idempotent and cheap (three
+/// Starts or stops the poll timer to match `should_poll`. Main thread only; idempotent and cheap (a few
 /// flag reads), so the visibility watcher's 500 ms tick calls it instead of a timer of our own, and no
-/// timer exists while the poll is off.
+/// timer exists while the poll is off. A resume after a pause restarts it on that tick.
 pub(crate) fn sync_poll() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     let bg_open = STATE.with(|c| c.borrow().is_some());
-    let want = should_poll(bg_open, crate::watch::any_background_visible(), app.isActive(), app.keyWindow().is_some());
+    let want = should_poll(bg_open, live_now(), app.isActive(), app.keyWindow().is_some());
     let running = POLL.with(|p| p.borrow().is_some());
     if want == running { return; }
     if !want {
@@ -181,13 +188,13 @@ pub(crate) fn sync_poll() {
         return;
     }
     let block = RcBlock::new(|_: NonNull<NSTimer>| {
-        // Re-checked on every fire, so the poll ends itself the moment a window turns key or the app
-        // deactivates, without waiting for the next watcher tick.
+        // Re-checked on every fire, so the poll ends itself the moment a window turns key, the app
+        // deactivates or the layers pause, without waiting for the next watcher tick.
         let Some(mtm) = MainThreadMarker::new() else { return };
         let app = NSApplication::sharedApplication(mtm);
         let state = STATE.with(|c| c.borrow().clone());
         match state {
-            Some(s) if should_poll(true, crate::watch::any_background_visible(), app.isActive(), app.keyWindow().is_some()) => s.on_poll(),
+            Some(s) if should_poll(true, live_now(), app.isActive(), app.keyWindow().is_some()) => s.on_poll(),
             _ => sync_poll(),
         }
     });
@@ -255,10 +262,10 @@ pub fn stop() {
 mod tests {
     use super::*;
 
-    #[test] fn polls_only_when_a_visible_background_is_open_the_app_is_active_and_no_window_is_key() {
+    #[test] fn polls_only_when_a_live_background_is_open_the_app_is_active_and_no_window_is_key() {
         assert!(should_poll(true, true, true, false));
         assert!(!should_poll(false, true, true, false), "no background");
-        assert!(!should_poll(true, false, true, false), "every background hidden or paused");
+        assert!(!should_poll(true, false, true, false), "paused, or every background hidden (see `live`)");
         assert!(!should_poll(true, true, false, false), "another app is active: the global monitor works");
         assert!(!should_poll(true, true, true, true), "a key window: the local monitor works");
     }

@@ -7,7 +7,7 @@
 //! Raw Input registration is per process and per device type: this replaces the registration tao
 //! makes at startup for its device events (unused by the app), and `stop()` removes it.
 
-use super::{over_desktop, DesktopPointer, MoveThrottle, EVENT};
+use super::{deliver, live_now, over_desktop, DesktopPointer, MoveThrottle, PointerGate};
 use crate::diag;
 use crate::layers::windows::{class_name, hwnd, is_background, is_ours, raw};
 use ::windows::core::w;
@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::sync::{mpsc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 /// HID usage page "generic desktop", usage "mouse".
 const USAGE_PAGE_GENERIC: u16 = 1;
@@ -87,7 +87,7 @@ fn under_below_normal(hit: HWND) -> bool {
 }
 
 /// Lives on the input thread only.
-struct Ctx { app: AppHandle, throttle: MoveThrottle, down: bool, last_hit: isize, under: bool, logged: u8 }
+struct Ctx { app: AppHandle, throttle: MoveThrottle, gate: PointerGate, down: bool, last_hit: isize, under: bool, logged: u8 }
 
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
@@ -99,6 +99,8 @@ impl Ctx {
         if released { self.down = false; }
         // Moves (and wheel turns) within 16 ms of the last sent move are dropped; clicks never are.
         if !(pressed || released) && !self.throttle.accept_move(Instant::now()) { return; }
+        // Paused or every background hidden: no lookup, nothing sent.
+        if !live_now() { return; }
         let mut pt = POINT::default();
         // SAFETY: plain queries.
         if unsafe { GetCursorPos(&mut pt) }.is_err() { return; }
@@ -108,11 +110,12 @@ impl Ctx {
             self.under = under_below_normal(hit);
         }
         let p = DesktopPointer { x: pt.x as f64, y: pt.y as f64, down: self.down, over_desktop: over_desktop(self.under, crate::clickthrough::over_any(pt.x, pt.y)) };
+        if !self.gate.admit(p.over_desktop) { return; }
         if self.logged < 5 {
             self.logged += 1;
             diag::log(format!("desktop-pointer {p:?} (window under cursor {:#x} {})", raw(hit), class_name(hit)));
         }
-        let _ = self.app.emit(EVENT, p);
+        deliver(&self.app, p);
     }
 }
 
@@ -173,7 +176,7 @@ fn pump(app: AppHandle, ready: mpsc::Sender<Result<isize, String>>) {
             let _ = ready.send(Err(format!("RegisterRawInputDevices: {e}")));
             return;
         }
-        CTX.with(|c| *c.borrow_mut() = Some(Ctx { app, throttle: MoveThrottle::default(), down: false, last_hit: -1, under: false, logged: 0 }));
+        CTX.with(|c| *c.borrow_mut() = Some(Ctx { app, throttle: MoveThrottle::default(), gate: PointerGate::default(), down: false, last_hit: -1, under: false, logged: 0 }));
         let _ = ready.send(Ok(raw(h)));
         let mut msg = MSG::default();
         // GetMessageW returns -1 on error, 0 on WM_QUIT.

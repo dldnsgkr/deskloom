@@ -49,10 +49,23 @@ pub fn visibility_state(label: String) -> VisibilityState {
     { let _ = label; state_for(None) }
 }
 
-/// False only when background layers have been decided and all of them are hidden; with no decision
-/// yet a layer counts as visible, as in `state_for`. Readable from any thread.
+/// False only when background layers (labels `bg-*`) have been decided and all of them are hidden;
+/// with no decision yet a layer counts as visible, as in `state_for`. `decided` lists the decided
+/// layers as (label, visible).
+pub fn any_visible_background<'a>(decided: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
+    let mut bgs = decided.into_iter().filter(|(l, _)| l.starts_with("bg-")).peekable();
+    bgs.peek().is_none() || bgs.any(|(_, v)| v)
+}
+
+/// `any_visible_background` for the layers the watch has decided now. Readable from any thread.
 #[cfg(target_os = "macos")]
 pub(crate) fn any_background_visible() -> bool { macos::any_background_visible() }
+
+#[cfg(windows)]
+pub(crate) fn any_background_visible() -> bool { self::windows::any_background_visible() }
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(crate) fn any_background_visible() -> bool { true }
 
 mod cover;
 
@@ -99,6 +112,14 @@ mod tests {
         assert_eq!(state_for(Some("occluded")), VisibilityState { visible: false, reason: "occluded" });
         assert_eq!(state_for(Some("fullscreen")), VisibilityState { visible: false, reason: "fullscreen" });
         assert_eq!(serde_json::to_string(&state_for(Some("occluded"))).unwrap(), r#"{"visible":false,"reason":"occluded"}"#);
+    }
+    #[test] fn backgrounds_count_as_visible_until_every_decided_one_is_hidden() {
+        assert!(any_visible_background([]), "nothing decided yet");
+        assert!(any_visible_background([("w-all", false), ("ch", false)]), "no background decided; widgets do not count");
+        assert!(any_visible_background([("bg-0", true)]));
+        assert!(any_visible_background([("bg-0", false), ("bg-1", true)]), "one screen still shows its background");
+        assert!(!any_visible_background([("bg-0", false)]));
+        assert!(!any_visible_background([("bg-0", false), ("bg-1", false), ("w-all", true)]));
     }
     #[test] fn serializes_as_the_common_interface() {
         let v = Visibility { label: "ch".into(), visible: false, reason: "occluded" };

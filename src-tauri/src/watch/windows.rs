@@ -93,6 +93,11 @@ pub fn decided(label: &str) -> Option<&'static str> {
     lock().entries.iter().find(|e| e.label == label).and_then(|e| e.last)
 }
 
+/// See `watch::any_background_visible`.
+pub fn any_background_visible() -> bool {
+    super::any_visible_background(lock().entries.iter().filter_map(|e| e.last.map(|r| (e.label.as_str(), r == "visible"))))
+}
+
 /// Sends the current state of `label` on every tick for a while again (after a re-attach).
 pub fn reannounce(label: &str) {
     let until = Instant::now() + ANNOUNCE;

@@ -86,8 +86,7 @@ pub fn decided(label: &str) -> Option<&'static str> {
 pub fn any_background_visible() -> bool {
     let g = DECIDED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = g.as_ref() else { return true };
-    let mut bgs = map.iter().filter(|(l, _)| l.starts_with("bg-")).peekable();
-    bgs.peek().is_none() || bgs.any(|(_, &v)| v)
+    super::any_visible_background(map.iter().map(|(l, &v)| (l.as_str(), v)))
 }
 
 fn is_visible(win: &NSWindow) -> bool {
