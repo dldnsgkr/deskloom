@@ -201,6 +201,42 @@ describe('createFrameLoop on a display that changes its refresh rate', () => {
   });
 });
 
+describe.each(ENGINES)('createFrameLoop after its grid was laid anew, in %s', (_, immediate) => {
+  // A check out of phase lays the grid from its rAF. However long the page ran before, the next check
+  // still comes within 10 s, so a later change of refresh rate is found as soon as on a fresh page.
+  it('follows a rate change within 10.5 s after five minutes and a phase shift', () => {
+    const { r, times, loop } = setup(60, immediate, immediate ? 1 : 0); loop.start();
+    const p = 1000 / 75; ticks(r, 75, 300000);
+    const shift = 300000 + p * 1.5; ticks(r, 75, 30000, shift);
+    const at = shift + 30000 + 1000 / 60; ticks(r, 60, 12500, at);
+    const settled = times.filter((t) => t >= at + 10500);
+    expect(settled.length).toBeGreaterThanOrEqual(110);
+    expectEven(settled, 60, 1);
+  });
+});
+
+// A rate change under OFF_SHARE shows in no single gap; the grid drifts off the refreshes instead.
+describe('createFrameLoop on a display whose rate changes a little (75 to 72 Hz)', () => {
+  it('re-measures after two checks out of phase where rAF waits for the refresh', () => {
+    const { r, times, loop } = setup(60); loop.start();
+    ticks(r, 75, 20000);
+    const at = 20000 + 1000 / 72; ticks(r, 72, 4000, at);
+    const settled = times.filter((t) => t >= at + 2000);
+    expect(settled.length).toBeGreaterThanOrEqual(70);
+    expectEven(settled, 72, 2);
+  });
+  // Where an idle rAF is served at once, checks 10 s apart on whole-Hz displays all fall on about the
+  // same phase, so they can stay in phase with the old period: frames keep its spacing, not the
+  // display's. They still never come closer than the cap allows.
+  it('keeps the cap where an idle rAF is served at once', () => {
+    const { r, times, loop } = setup(60, true, 1); loop.start();
+    ticks(r, 75, 20000);
+    const n0 = times.length;
+    ticks(r, 72, 60000, 20000 + 1000 / 72);
+    gaps(times.slice(n0)).forEach((g) => expect(g).toBeGreaterThanOrEqual(1000 / 60 - 1));
+  });
+});
+
 describe.each(ENGINES)('createFrameLoop on a display whose refresh phase moves, in %s', (_, immediate) => {
   // Another display with the same rate: the refreshes come half a period later than before. Where an
   // idle rAF is served at once, frames on timers show nothing of it until the next check (10 s).

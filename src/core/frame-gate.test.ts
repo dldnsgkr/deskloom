@@ -48,10 +48,28 @@ describe('createFrameGate', () => {
     expect(run(30, [16, 16, 16, 16, 17, 15]).out).toEqual([32, 32, 32]);
   });
   it('passes every frame of a loop at the same cap whose frames jitter by several ms', () => {
-    // A loop capped at 30 never draws two frames closer than 1000/30 less a few ms of jitter.
-    const dts = Array.from({ length: 90 }, (_, i) => 30 + ((i * 7) % 8)); // 30 to 37 ms
-    const { out } = run(30, dts);
-    expect(out).toEqual(dts);
+    // Once the gate has seen a few of the loop's frames: the spacing it goes by is theirs.
+    const dts = Array.from({ length: 90 }, (_, i) => 25 + ((i * 7) % 13)); // 25 to 37 ms
+    const { out } = run(30, [...repeat(1000 / 30, 8), ...dts]);
+    expect(out.slice(8)).toEqual(dts);
+  });
+  it('passes the short frame that follows a late one of a loop at its own rate', () => {
+    // A loop at 30 on a 60 Hz display in WebKit (1 ms timestamps): a timer goes off 5 ms late, and the
+    // next frame, back on the grid, comes 5 ms short.
+    const steady = [33, 34, 33, 33, 34, 33, 34, 33];
+    const dts = [...steady, 39, 28, 33, 34, 33, ...steady, 38, 29, 34, 33];
+    expect(run(30, dts).out).toEqual(dts);
+  });
+  it('follows the loop when it slows to the rate of the part', () => {
+    // The page's fastest part stopped: the loop goes from 60 to 30 and the part draws on every frame.
+    const { at } = run(30, [...repeat(1000 / 60, 30), ...repeat(1000 / 30, 30)]);
+    const g = gaps(at.filter((t) => t >= 500 + 6 * 1000 / 30));
+    g.forEach((x) => expect(x).toBeCloseTo(1000 / 30, 6));
+  });
+  it('does not draw on every frame of a loop that just sped up', () => {
+    // A part at 60 woke: the loop goes from 30 to 60 before the gate has seen its new spacing.
+    const { at } = run(30, [...repeat(1000 / 30, 30), ...repeat(1000 / 60, 30)]);
+    gaps(at).forEach((x) => expect(x).toBeGreaterThan(1000 / 30 * 0.6));
   });
   it('never passes two frames in a row of a loop twice as fast, even with jitter', () => {
     const dts = Array.from({ length: 120 }, (_, i) => 1000 / 60 - 4 + ((i * 5) % 9)); // 12.7 to 20.7 ms

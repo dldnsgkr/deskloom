@@ -40,8 +40,10 @@ const MAX_SAMPLE_MS = 50;
  *  rate changed (the window went to another display). */
 const OFF_SHARE = 0.15;
 const OFF_IN_A_ROW = 3;
-/** A rAF timestamp further than this share of a period from the refresh grid is out of phase. */
+/** A rAF timestamp further than this share of a period from the refresh grid is out of phase. Checks
+ *  out of phase this many times in a row mean the rate changed by less than OFF_SHARE. */
 const PHASE_SHARE = 0.4;
+const OUT_OF_PHASE_IN_A_ROW = 2;
 /** Back-to-back rAFs asked for to check the refresh period while frames wait on timers: enough for
  *  OFF_IN_A_ROW gaps. Checked when the span of refreshes the period was taken over could double, and
  *  at least this often. */
@@ -72,9 +74,12 @@ export function paceDivisor(refreshMs: number, maxFps: number): number {
  * layer tree commit to the UI process). It waits on a timer and asks for one rAF. Chromium serves it at
  * the next refresh, so the timer goes off a little early; WebKit serves a rAF asked for while idle at
  * once, so once that is seen the timer goes off when the frame is due. Back-to-back rAFs are then
- * asked for only to check the period: when its span of refreshes could double, at least every 10 s,
- * after a restart, and when a frame comes late. In WebKit frames on timers show nothing of a changed
- * refresh rate or phase, so there the change is found at the next check.
+ * asked for only to check the period: when its span of refreshes could double, at least every 10 s
+ * (also after a check out of phase lays the grid anew), after a restart, and when a frame comes late.
+ * In WebKit frames on timers show nothing of a changed refresh rate or phase, so there the change is
+ * found at the next check. Two checks in a row out of phase mean the rate changed by less than
+ * OFF_SHARE, and the period is measured again; where frames on timers are served at once, checks 10 s
+ * apart can all fall on the same phase and miss such a change.
  */
 export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
   const raf = opts.raf ?? ((cb) => requestAnimationFrame(cb));
@@ -97,7 +102,8 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
   // Refresh period.
   let period = 0; // ms; 0 while unknown
   let ref = 0; // a refresh-aligned rAF time the frame grid is laid from
-  let span = 0; // refreshes between ref and the timestamp `period` was last taken from
+  let span = 0; // refreshes the period was last taken over; the next check counts up to double
+  let outOfPhase = 0; // checks out of phase in a row
   let n = 1; // refreshes per frame
   let prevAligned = -1; // time of the previous rAF if it was served at a refresh, else -1
   const samples = new Float64Array(MEASURE_SAMPLES); // the last gaps in a row, a ring
@@ -122,7 +128,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
   };
 
   const remeasure = (): void => {
-    period = 0; span = 0; sampleCount = 0; offInARow = 0; bestLate = Infinity;
+    period = 0; span = 0; sampleCount = 0; offInARow = 0; outOfPhase = 0; bestLate = Infinity;
   };
 
   /** The period from the gaps in the ring, MEASURE_SAMPLES in a row, unless an end of them is off. */
@@ -151,13 +157,17 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
     bestLate = Infinity;
     if (period === 0 || late === Infinity) return;
     const inPhase = Math.abs(late) <= PHASE_SHARE * period;
+    outOfPhase = inPhase ? 0 : outOfPhase + 1;
+    if (outOfPhase >= OUT_OF_PHASE_IN_A_ROW) { remeasure(); return; }
     if (inPhase && k > span && k <= 2 * span + CHECK_RAFS) {
       // A longer span refines the period. Only up to double the last one: with the period off by at
       // most a ms or two over `span` refreshes, rounding still counts the refreshes right.
       setPeriod((at - ref) / k, ref, k);
     } else if (!inPhase || k > 2 * span + CHECK_RAFS) {
-      // Out of phase, or too far to count the refreshes: lay the grid from here, check again in reach.
+      // Out of phase, or too far to count the refreshes: lay the grid from here. The next check counts
+      // from here too, so it must not be more than CHECK_EVERY_MS away however long the span had grown.
       ref = at;
+      span = Math.min(span, Math.floor(CHECK_EVERY_MS / 2 / period));
       planCheck();
     }
   };
