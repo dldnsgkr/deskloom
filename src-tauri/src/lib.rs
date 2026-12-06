@@ -28,7 +28,9 @@ pub fn run() {
     runstate::init(stage::stage_args(&args).forced_fps.or(preset.as_ref().map(|p| p.fps)));
     let lab_window = mode == Mode::Lab && lab::wants_lab_window(&args);
     let mut builder = tauri::Builder::default();
-    // Stage mode only, so a measurement run and the lab can start beside a running stage.
+    // Stage mode only, so the lab and its measuring presets can start beside a running stage. A
+    // stage-mode measuring run (`--one-bg`, `--fps=`) is stage mode as well: beside a running stage,
+    // from any path, it hands over to it and exits at once, so the running app must be quit first.
     // The single-instance plugin goes first: a second launch must end before anything else starts.
     if mode == Mode::Stage {
         builder = builder

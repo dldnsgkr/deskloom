@@ -10,7 +10,9 @@
 # memory of the app and its WebKit helper processes once a second, and prints one last line:
 #   state=<> avg_cpu=<% of one core> max_mem_mb=<MB> verdict=PASS|FAIL
 # The layer windows show on screen while this runs; do not touch the mouse.
-# Quit the app first: the script refuses to start while the same app (same path) is running.
+# Quit the app first: the script refuses to start while the same app (same path) is running. With
+# --stage, also quit a copy from any other path (the installed app, a login-item start): only one
+# stage runs at a time, so the measured copy would hand over to it and exit at once.
 set -u
 usage="usage: $0 <App.app> <paused|ac|battery> [seconds=60] [--stage [--all-screens]]"
 stage=0; all_screens=0; pos=()
@@ -81,7 +83,13 @@ fi
 sleep 15
 
 main_pids="$(find_app_pids)"
-if [ -z "$main_pids" ]; then echo "the app did not start: $app" >&2; echo "${mode_prefix}state=$state avg_cpu=NA max_mem_mb=NA verdict=FAIL"; exit 1; fi
+if [ -z "$main_pids" ]; then
+  echo "the app did not start: $app" >&2
+  if [ "$stage" = 1 ]; then
+    echo "with --stage this usually means the app is already running from another path (the installed app or a login-item start): only one stage runs at a time, so this copy handed over to it and exited. Quit the running app first (from its menu bar icon), then run again." >&2
+  fi
+  echo "${mode_prefix}state=$state avg_cpu=NA max_mem_mb=NA verdict=FAIL"; exit 1
+fi
 
 # Helpers of ours: WebKit processes whose responsible process (what Activity Monitor groups by) is the app.
 # Fallback if that lookup is unavailable: WebKit processes that appeared after the app was opened (unverified).

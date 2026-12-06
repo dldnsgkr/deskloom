@@ -10,7 +10,9 @@
 # memory of the app and the processes it started once a second, and prints one last line:
 #   state=<> avg_cpu=<% of one core> max_mem_mb=<MB> verdict=PASS|FAIL
 # The layer windows show on screen while this runs; do not touch the mouse.
-# Quit the app first: the script refuses to start while the same exe (same path) is running.
+# Quit the app first: the script refuses to start while the same exe (same path) is running. With
+# -Stage, also quit a copy from any other path (the installed app, a login start): only one stage
+# runs at a time, so the measured copy would hand over to it and exit at once.
 # The exe gets Unblock-File first: a copy downloaded with a browser carries the Mark of the Web,
 # and SmartScreen would stop it before it starts.
 param(
@@ -104,6 +106,7 @@ try {
 
 if ($cpuSamples.Count -eq 0) {
   [Console]::Error.WriteLine("no usable samples (no process rows came back); the run is invalid")
+  if ($Stage) { [Console]::Error.WriteLine("with -Stage this usually means the app is already running from another path (the installed app or a login start): only one stage runs at a time, so this copy handed over to it and exited. Quit the running app first (from its tray icon), then run again.") }
   Write-Output ("{0}state={1} avg_cpu=NA max_mem_mb=NA verdict=FAIL" -f $modePrefix, $State)
   exit 1
 }
