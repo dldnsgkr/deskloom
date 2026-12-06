@@ -1,7 +1,8 @@
-# usage: powershell -ExecutionPolicy Bypass -File measure-windows.ps1 -Exe <App.exe> -State <paused|ac> -Widgets <per-window|one-window> -WidgetHost <bottom|desktop-child> [-Seconds 60]
-# Opens the app with the baseline preset and without the lab window (--no-lab), samples CPU and
+# usage: powershell -ExecutionPolicy Bypass -File measure-windows.ps1 -Exe <App.exe> -State <paused|ac> -WidgetHost <bottom|desktop-child> [-Seconds 60]
+# Opens the app with the baseline preset (one background on the primary screen, 4 widgets in one
+# window, one character) and without the lab window (--no-lab), samples CPU and
 # memory of the app and the processes it started once a second, and prints one last line:
-#   state=<> widgets=<> avg_cpu=<% of one core> max_mem_mb=<MB> verdict=PASS|FAIL
+#   state=<> avg_cpu=<% of one core> max_mem_mb=<MB> verdict=PASS|FAIL
 # The layer windows show on screen while this runs; do not touch the mouse.
 # Quit the app first: the script refuses to start while the same exe (same path) is running.
 # The exe gets Unblock-File first: a copy downloaded with a browser carries the Mark of the Web,
@@ -9,7 +10,6 @@
 param(
   [Parameter(Mandatory)][string]$Exe,
   [Parameter(Mandatory)][ValidateSet('paused','ac')][string]$State,
-  [Parameter(Mandatory)][ValidateSet('per-window','one-window')][string]$Widgets,
   [Parameter(Mandatory)][ValidateSet('bottom','desktop-child')][string]$WidgetHost,
   [int]$Seconds = 60
 )
@@ -24,7 +24,7 @@ if ($running.Count -gt 0) {
 }
 try { Unblock-File -Path $exePath } catch { [Console]::Error.WriteLine("warning: Unblock-File failed ($_); if SmartScreen asks, allow the app and run again") }
 
-$proc = Start-Process -FilePath $exePath -ArgumentList "--lab-preset=baseline", "--no-lab", "--fps=$fps", "--widgets=$Widgets", "--win-widget-host=$WidgetHost" -PassThru
+$proc = Start-Process -FilePath $exePath -ArgumentList "--lab-preset=baseline", "--no-lab", "--one-bg", "--widgets=one-window", "--fps=$fps", "--win-widget-host=$WidgetHost" -PassThru
 $rootStart = $null
 try { $rootStart = $proc.StartTime } catch { }
 
@@ -85,7 +85,7 @@ try {
 
 if ($cpuSamples.Count -eq 0) {
   [Console]::Error.WriteLine("no usable samples (no process rows came back); the run is invalid")
-  Write-Output ("state={0} widgets={1} avg_cpu=NA max_mem_mb=NA verdict=FAIL" -f $State, $Widgets)
+  Write-Output ("state={0} avg_cpu=NA max_mem_mb=NA verdict=FAIL" -f $State)
   exit 1
 }
 Write-Host "samples used: $($cpuSamples.Count) of $Seconds"
@@ -96,5 +96,5 @@ $cpuOk = switch ($State) { 'paused' { $avg -lt 1 } 'ac' { $avg -le 8 } default {
 $ok = $cpuOk -and ($maxMem -le 200)
 $verdict = if ($ok) { 'PASS' } else { 'FAIL' }
 $ci = [System.Globalization.CultureInfo]::InvariantCulture
-Write-Output ("state={0} widgets={1} avg_cpu={2} max_mem_mb={3} verdict={4}" -f $State, $Widgets, $avg.ToString('F2', $ci), $maxMem.ToString('F1', $ci), $verdict)
+Write-Output ("state={0} avg_cpu={1} max_mem_mb={2} verdict={3}" -f $State, $avg.ToString('F2', $ci), $maxMem.ToString('F1', $ci), $verdict)
 if (-not $ok) { exit 1 }

@@ -1,17 +1,17 @@
 #!/bin/bash
-# usage: measure-mac.sh <App.app> <paused|ac|battery> <per-window|one-window> [seconds=60]
-# Opens the app with the baseline preset and without the lab window (--no-lab), samples CPU and
+# usage: measure-mac.sh <App.app> <paused|ac|battery> [seconds=60]
+# Opens the app with the baseline preset (one background on the primary screen, 4 widgets in one
+# window, one character) and without the lab window (--no-lab), samples CPU and
 # memory of the app and its WebKit helper processes once a second, and prints one last line:
-#   state=<> widgets=<> avg_cpu=<% of one core> max_mem_mb=<MB> verdict=PASS|FAIL
+#   state=<> avg_cpu=<% of one core> max_mem_mb=<MB> verdict=PASS|FAIL
 # The layer windows show on screen while this runs; do not touch the mouse.
 # Quit the app first: the script refuses to start while the same app (same path) is running.
 set -u
-if [ $# -lt 3 ]; then echo "usage: $0 <App.app> <paused|ac|battery> <per-window|one-window> [seconds=60]" >&2; exit 2; fi
+if [ $# -lt 2 ]; then echo "usage: $0 <App.app> <paused|ac|battery> [seconds=60]" >&2; exit 2; fi
 here="$(cd "$(dirname "$0")" && pwd)"
 app="$(cd "$1" 2>/dev/null && pwd -P)" || { echo "no such app: $1" >&2; exit 2; }
-state="$2"; widgets="$3"; secs="${4:-60}"
+state="$2"; secs="${3:-60}"
 case "$state" in paused) fps=0 ;; ac) fps=60 ;; battery) fps=30 ;; *) echo "unknown state: $state" >&2; exit 2 ;; esac
-case "$widgets" in per-window|one-window) ;; *) echo "unknown widgets: $widgets" >&2; exit 2 ;; esac
 exe_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist" 2>/dev/null)"
 exe="$app/Contents/MacOS/$exe_name"
 if [ -z "$exe_name" ] || [ ! -x "$exe" ]; then echo "not an app bundle (no executable named in Info.plist): $app" >&2; exit 2; fi
@@ -54,11 +54,11 @@ fi
 
 rp=""; helpers=""
 before="$(pgrep -f com.apple.WebKit | sort)"
-open -n "$app" --args --lab-preset=baseline --no-lab --fps="$fps" --widgets="$widgets"
+open -n "$app" --args --lab-preset=baseline --no-lab --one-bg --widgets=one-window --fps="$fps"
 sleep 15
 
 main_pids="$(find_app_pids)"
-if [ -z "$main_pids" ]; then echo "the app did not start: $app" >&2; echo "state=$state widgets=$widgets avg_cpu=NA max_mem_mb=NA verdict=FAIL"; exit 1; fi
+if [ -z "$main_pids" ]; then echo "the app did not start: $app" >&2; echo "state=$state avg_cpu=NA max_mem_mb=NA verdict=FAIL"; exit 1; fi
 
 # Helpers of ours: WebKit processes whose responsible process (what Activity Monitor groups by) is the app.
 # Fallback if that lookup is unavailable: WebKit processes that appeared after the app was opened (unverified).
@@ -100,9 +100,9 @@ if [ "${empty:-0}" != 0 ]; then
 fi
 if [ "$top_ok" != 0 ] || [ "$cpu" = NA ] || [ -z "$cpu" ]; then
   echo "no usable samples (top failed or none of the processes showed up); the run is invalid" >&2
-  echo "state=$state widgets=$widgets avg_cpu=NA max_mem_mb=NA verdict=FAIL"
+  echo "state=$state avg_cpu=NA max_mem_mb=NA verdict=FAIL"
   exit 1
 fi
 verdict="$(awk -v state="$state" -v cpu="$cpu" -v mem="$mem" -f "$here/verdict.awk")"
-echo "state=$state widgets=$widgets avg_cpu=$cpu max_mem_mb=$mem verdict=$verdict"
+echo "state=$state avg_cpu=$cpu max_mem_mb=$mem verdict=$verdict"
 [ "$verdict" = PASS ]

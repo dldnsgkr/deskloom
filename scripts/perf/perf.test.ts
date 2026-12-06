@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 
 const awk = (file: string, vars: Record<string, string | number>, input = '/dev/null') =>
   execFileSync('awk', [...Object.entries(vars).flatMap(([k, v]) => ['-v', `${k}=${v}`]), '-f', file, input], { encoding: 'utf8' }).trim();
@@ -46,4 +47,18 @@ describe.skipIf(process.platform === 'win32')('verdict.awk', () => {
   it('battery allows up to 4%', () => { expect(v('battery', 4.0, 120)).toBe('PASS'); expect(v('battery', 4.01, 120)).toBe('FAIL'); });
   it('memory allows up to 200MB in every state', () => { expect(v('ac', 1, 200)).toBe('PASS'); expect(v('paused', 0.5, 200.1)).toBe('FAIL'); });
   it('an unknown state fails', () => { expect(v('turbo', 0, 0)).toBe('FAIL'); });
+});
+
+describe('measuring scripts', () => {
+  const read = (f: string) => readFileSync(`scripts/perf/${f}`, 'utf8');
+  for (const f of ['measure-mac.sh', 'measure-windows.ps1']) {
+    it(`${f} always runs the one-background, one-window baseline and has no widgets option`, () => {
+      const text = read(f);
+      expect(text).toContain('--one-bg');
+      expect(text).toContain('--widgets=one-window');
+      expect(text).not.toContain('per-window');
+      expect(text).not.toMatch(/widgets=<>|widgets=\{|widgets=\$/);
+      expect(text).not.toMatch(/\$Widgets\b|\$widgets\b/);
+    });
+  }
 });

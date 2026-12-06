@@ -10,9 +10,10 @@ use tauri::{PhysicalPosition, PhysicalSize};
 pub enum WidgetLayout { #[default] PerWindow, OneWindow }
 
 /// `bg_scene`: which page draws the background, `rain-gl` (WebGL, the default) or `rain-window` (canvas 2D).
+/// `one_bg`: the background goes on the primary monitor only (absent in the lab's requests: every monitor).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LabSpec { pub kind: LayerKind, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost, pub fps: u8, pub bg_scene: Option<String> }
+pub struct LabSpec { pub kind: LayerKind, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost, pub fps: u8, pub bg_scene: Option<String>, #[serde(default)] pub one_bg: bool }
 
 /// The background scene for a requested name; anything unknown falls back to the WebGL one.
 fn background_scene(requested: Option<&str>) -> &'static str {
@@ -24,13 +25,14 @@ fn background_scene(requested: Option<&str>) -> &'static str {
 }
 
 #[derive(Debug, PartialEq)]
-pub struct LabPreset { pub fps: u8, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost }
+pub struct LabPreset { pub fps: u8, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost, pub one_bg: bool }
 
 pub fn parse_lab_args(args: &[String]) -> Option<LabPreset> {
     if !args.iter().any(|a| a == "--lab-preset=baseline") { return None; }
-    let mut p = LabPreset { fps: 60, widgets: WidgetLayout::PerWindow, win_widget_host: WinWidgetHost::Bottom };
+    let mut p = LabPreset { fps: 60, widgets: WidgetLayout::PerWindow, win_widget_host: WinWidgetHost::Bottom, one_bg: false };
     for a in args {
-        if let Some(v) = a.strip_prefix("--fps=") {
+        if a == "--one-bg" { p.one_bg = true; }
+        else if let Some(v) = a.strip_prefix("--fps=") {
             match v { "0" => p.fps = 0, "30" => p.fps = 30, "60" => p.fps = 60,
                 _ => diag::log(format!("bad --fps value: {v}")) }
         } else if let Some(v) = a.strip_prefix("--widgets=") {
@@ -237,10 +239,10 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
     match spec.kind {
         LayerKind::Background => {
             close_prefix(app, "bg-").await?;
-            let mut monitors = app.available_monitors().map_err(|e| e.to_string())?;
+            let mut monitors = if spec.one_bg { Vec::new() } else { app.available_monitors().map_err(|e| e.to_string())? };
             if monitors.is_empty() {
-                // Seen when the OS display list is unavailable; still give the primary monitor a background.
-                diag::log("available_monitors() returned none; using the primary monitor only");
+                // One-background runs, or the OS display list is unavailable: the primary monitor only.
+                if !spec.one_bg { diag::log("available_monitors() returned none; using the primary monitor only"); }
                 monitors.push(primary.clone());
             }
             let scene = background_scene(spec.bg_scene.as_deref());
@@ -361,7 +363,7 @@ pub fn lab_set_hit_rects(_app: AppHandle, label: String, rects: Vec<crate::geome
 
 pub async fn open_preset(app: AppHandle, p: LabPreset) {
     for kind in [LayerKind::Background, LayerKind::Widget, LayerKind::Character] {
-        let spec = LabSpec { kind, widgets: p.widgets, win_widget_host: p.win_widget_host, fps: p.fps, bg_scene: None };
+        let spec = LabSpec { kind, widgets: p.widgets, win_widget_host: p.win_widget_host, fps: p.fps, bg_scene: None, one_bg: p.one_bg };
         if let Err(e) = do_open(&app, &spec).await { diag::log(format!("preset open failed: {e}")); }
     }
 }
@@ -389,12 +391,12 @@ mod tests {
     #[test] fn reads_all_preset_options() {
         assert_eq!(
             parse_lab_args(&args(&["app", "--lab-preset=baseline", "--fps=30", "--widgets=one-window", "--win-widget-host=desktop-child"])),
-            Some(LabPreset { fps: 30, widgets: WidgetLayout::OneWindow, win_widget_host: WinWidgetHost::DesktopChild }));
+            Some(LabPreset { fps: 30, widgets: WidgetLayout::OneWindow, win_widget_host: WinWidgetHost::DesktopChild, one_bg: false }));
     }
     #[test] fn bad_values_fall_back_to_defaults() {
         assert_eq!(
             parse_lab_args(&args(&["app", "--lab-preset=baseline", "--fps=45", "--widgets=grid"])),
-            Some(LabPreset { fps: 60, widgets: WidgetLayout::PerWindow, win_widget_host: WinWidgetHost::Bottom }));
+            Some(LabPreset { fps: 60, widgets: WidgetLayout::PerWindow, win_widget_host: WinWidgetHost::Bottom, one_bg: false }));
     }
     #[test] fn no_lab_drops_the_lab_window_only_with_a_preset() {
         assert!(wants_lab_window(&args(&["app"])));
@@ -406,7 +408,15 @@ mod tests {
     #[test] fn no_lab_leaves_the_preset_unchanged() {
         assert_eq!(
             parse_lab_args(&args(&["app", "--lab-preset=baseline", "--fps=30", "--no-lab", "--widgets=one-window"])),
-            Some(LabPreset { fps: 30, widgets: WidgetLayout::OneWindow, win_widget_host: WinWidgetHost::Bottom }));
+            Some(LabPreset { fps: 30, widgets: WidgetLayout::OneWindow, win_widget_host: WinWidgetHost::Bottom, one_bg: false }));
+    }
+    #[test] fn one_bg_is_read_and_off_by_default() {
+        let one = |a: &[&str]| parse_lab_args(&args(a)).map(|p| p.one_bg);
+        assert_eq!(one(&["app", "--lab-preset=baseline"]), Some(false));
+        assert_eq!(one(&["app", "--lab-preset=baseline", "--one-bg"]), Some(true));
+        assert_eq!(
+            parse_lab_args(&args(&["app", "--one-bg", "--lab-preset=baseline", "--no-lab", "--fps=0", "--widgets=one-window"])),
+            Some(LabPreset { fps: 0, widgets: WidgetLayout::OneWindow, win_widget_host: WinWidgetHost::Bottom, one_bg: true }));
     }
     #[test] fn widget_slots_wrap_to_a_new_column_on_short_screens() {
         assert_eq!(widget_slots(2560.0, 1080.0, 4), [(2280.0, 40.0), (2280.0, 344.0), (2280.0, 648.0), (2016.0, 40.0)]);
