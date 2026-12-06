@@ -5,7 +5,7 @@ import { createRainGl, type RainGl } from './gl';
 import { createRainSim, type RainSim } from './sim';
 
 /** Canvas resolution relative to the screen's (capped at 2x). Settled by measurement in plan 2, Task 4:
- *  it stays 1, since a lower scale saved no CPU (all layers 17.9 % vs 17.8 %). */
+ *  it stays 1, since with every layer on, half scale measured the same (17.9 % vs 17.8 % at 1). */
 const RENDER_SCALE = 1;
 /** The city textures' resolution relative to the canvas: drops show the sharp city shrunk five times
  *  and the blurred one is soft, so half per axis looks the same. */
