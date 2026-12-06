@@ -1,35 +1,33 @@
 import { MAX_FRAME_DT_MS } from './frame-loop';
 
-/** Remainder carried past a passed frame, so a rate the loop's frames do not divide evenly (a 144 Hz
- *  display) still averages out. Kept small so that it never lets the very next loop frame through. */
-const MAX_CARRY_MS = 2;
+/** How much earlier than its interval a part may draw: the loop's frames jitter by a few ms (refresh
+ *  timestamps, timers). A loop faster than the part by less than this per frame (no common refresh
+ *  rate gives one) still passes every frame. */
+const JITTER_MS = 4;
 
 /** Lets one part of a page draw at a lower rate than the page's frame loop. */
 export interface FrameGate {
   /** The loop drew a frame dtMs after its previous one; the part wants at most maxFps frames a second.
-   *  Returns the time since the part last drew (capped like the loop's dt) when this frame is the one
-   *  nearest to when it is due, or null to skip it. A loop no faster than maxFps passes every frame. */
+   *  Returns the time since the part last drew (capped like the loop's dt) once that is a whole
+   *  interval, or null to skip the frame. The loop draws evenly (every n-th refresh), so the part draws
+   *  on every k-th loop frame, the fewest that keep it at or under maxFps: a 37.5 fps loop gives a
+   *  30 fps part 18.75. A loop no faster than maxFps passes every frame. */
   step(dtMs: number, maxFps: number): number | null;
   /** Forgets the collected time, e.g. after the part drew outside the gate. */
   reset(): void;
 }
 
 export function createFrameGate(): FrameGate {
-  let credit = 0; // time toward the part's next frame
   let since = 0; // time since the part last drew
   return {
     step(dtMs, maxFps) {
-      const interval = 1000 / maxFps;
-      credit += dtMs;
       since += dtMs;
-      // Draw now unless the next loop frame, about dtMs later, would be nearer to the due time.
-      if (credit < interval - dtMs / 2) return null;
-      credit = Math.min(Math.max(credit - interval, 0), MAX_CARRY_MS);
+      if (since < 1000 / maxFps - JITTER_MS) return null;
       const d = Math.min(since, MAX_FRAME_DT_MS);
       since = 0;
       return d;
     },
-    reset() { credit = 0; since = 0; },
+    reset() { since = 0; },
   };
 }
 

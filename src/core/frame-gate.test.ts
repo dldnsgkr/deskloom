@@ -48,7 +48,8 @@ describe('createFrameGate', () => {
     expect(run(30, [16, 16, 16, 16, 17, 15]).out).toEqual([32, 32, 32]);
   });
   it('passes every frame of a loop at the same cap whose frames jitter by several ms', () => {
-    const dts = Array.from({ length: 90 }, (_, i) => 25 + ((i * 7) % 13)); // 25 to 37 ms
+    // A loop capped at 30 never draws two frames closer than 1000/30 less a few ms of jitter.
+    const dts = Array.from({ length: 90 }, (_, i) => 30 + ((i * 7) % 8)); // 30 to 37 ms
     const { out } = run(30, dts);
     expect(out).toEqual(dts);
   });
@@ -58,12 +59,26 @@ describe('createFrameGate', () => {
     expect(out.length).toBeGreaterThanOrEqual(56); expect(out.length).toBeLessThanOrEqual(61);
     gaps(at).forEach((g) => expect(g).toBeGreaterThan(22));
   });
-  it('averages its rate evenly behind a 60fps loop on a 144Hz display', () => {
-    const dts = loopDts(60, 144, 2000);
-    expect(new Set(dts.map((d) => Math.round(d * 10))).size).toBe(2); // 13.9 and 20.8 ms steps
-    const { out, at } = run(30, dts);
-    expect(out.length).toBeGreaterThanOrEqual(58); expect(out.length).toBeLessThanOrEqual(61);
-    gaps(at).forEach((g) => expect(g).toBeLessThanOrEqual(42));
+  // Behind a frame loop, which draws on every n-th display refresh: the gate passes every k-th loop
+  // frame, the fewest that keep it at or under its rate, so its frames stay evenly spaced too.
+  it.each([
+    // display Hz, loop cap, loop fps, gate fps behind it
+    [60, 60, 60, 30], [60, 30, 30, 30],
+    [75, 60, 37.5, 18.75], [75, 30, 25, 25],
+    [120, 60, 60, 30], [120, 30, 30, 30],
+    [144, 60, 48, 24], [144, 30, 28.8, 28.8],
+  ])('on a %iHz display behind a loop capped at %i (%f fps) draws at %f fps, evenly', (hz, cap, loopFps, gateFps) => {
+    const dts = loopDts(cap, hz, 4000).slice(20); // past the loop's measuring of the refresh period
+    dts.forEach((d) => expect(d).toBeCloseTo(1000 / loopFps, 6));
+    const { out, at, elapsed } = run(30, dts);
+    expect(out.length / (elapsed / 1000)).toBeCloseTo(gateFps, 0);
+    gaps(at).forEach((g) => expect(g).toBeCloseTo(1000 / gateFps, 6));
+  });
+  it('never passes frames closer than its interval less the jitter allowance', () => {
+    for (const fps of [30, 37.5, 45, 48, 50, 55, 60]) {
+      const { at } = run(30, repeat(1000 / fps, 120));
+      gaps(at).forEach((g) => expect(g, `loop at ${fps}`).toBeGreaterThanOrEqual(1000 / 30 - 4));
+    }
   });
   it('hands over dts that add up to the time that passed', () => {
     const { out, at } = run(30, loopDts(60, 144, 2000));
