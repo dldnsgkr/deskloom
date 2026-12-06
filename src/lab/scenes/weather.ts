@@ -1,4 +1,4 @@
-import { createRain } from './rain';
+import { createRainPane, stillCity } from '../../scenes/rain/pane';
 import { setup, rr } from './canvas-util';
 import type { SceneFactory } from './types';
 
@@ -38,20 +38,22 @@ function drawFrame(c: HTMLCanvasElement): void {
   ctx.fillStyle = g; ctx.fill();
 }
 
-export const weatherScene: SceneFactory = (root) => {
+/** The rain behind the glass is a WebGL pane of the glass's own size; it does not follow the cursor. */
+export const weatherScene: SceneFactory = (root, ctx) => {
   const box = document.createElement('div');
   box.style.cssText = `position:absolute;left:0;top:0;width:${W}px;height:${H}px`;
-  const rainCanvas = document.createElement('canvas');
-  rainCanvas.style.cssText = `position:absolute;left:${gx}px;top:${gy}px`;
+  const glass = document.createElement('div');
+  glass.style.cssText = `position:absolute;left:${gx}px;top:${gy}px;width:${gw}px;height:${gh}px`;
   const frameCanvas = document.createElement('canvas');
   frameCanvas.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none';
-  box.append(rainCanvas, frameCanvas);
+  box.append(glass, frameCanvas);
   root.append(box);
-  const rain = createRain(rainCanvas, { width: gw, height: gh });
   drawFrame(frameCanvas);
+  const pane = createRainPane(glass, { width: gw, height: gh, onRestored: () => ctx.requestFrames() });
+  if (!pane) stillCity(glass, gw, gh); // removed with the box
   return {
-    wantsFrames: () => true,
-    frame: (dt) => rain.frame(dt),
-    destroy: () => box.remove(),
+    wantsFrames: () => pane?.live ?? false,
+    frame: (dt) => pane?.frame(dt),
+    destroy: () => { pane?.destroy(); box.remove(); },
   };
 };

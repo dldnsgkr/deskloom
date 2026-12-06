@@ -54,6 +54,21 @@ describe('createRainSim', () => {
   it('a huge dt does not explode', () => { const s = mk(); s.step(100); expect(Number.isFinite(s.drops[1])).toBe(true); });
   it('flash decays to zero', () => { const s = mk(); s.flash = 1; for (let i = 0; i < 60; i++) s.step(16); expect(s.flash).toBe(0); });
 
+  it('a widget-sized pane keeps its glass mostly clear', () => {
+    // The weather widget's glass, 200x212: drop counts scale with the area, drop sizes do not. About 6%
+    // is covered at worst; the full-screen count (MAX_DROPS) would cover about 12%.
+    const W = 200, H = 212;
+    const s = createRainSim({ width: W, height: H, random: seeded(1) });
+    let worst = 0;
+    for (let i = 0; i < 60 * 120; i++) {
+      s.step(16);
+      let covered = 0;
+      for (let k = 0; k < s.count; k++) covered += Math.PI * s.drops[k * 4 + 2] ** 2 * 1.12; // r x 1.12r ellipse
+      worst = Math.max(worst, covered / (W * H));
+    }
+    expect(worst).toBeLessThan(0.09);
+  });
+
   it('keeps the same drop buffer', () => {
     const s = mk();
     const drops = s.drops;
