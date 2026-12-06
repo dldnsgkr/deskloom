@@ -7,6 +7,7 @@ import { widgetSlots, SLOT_W, SLOT_H } from '../lab/scenes/widget-slots';
 import type { Scene, SceneFactory } from '../lab/scenes/types';
 import { rectsChanged, type HitRect } from '../core/hit-rect';
 import { createTauriHitReporter } from '../core/hit-reporter';
+import { createFrameGate, fastestRate, type FrameGate } from '../core/frame-gate';
 
 // Same layout as the per-window structure (lab.rs): four 240x280 slots, filled top to bottom from
 // the top-right corner and wrapping to a new column on the left (see widget-slots.ts).
@@ -17,11 +18,13 @@ export { rectsChanged };
 /** One big transparent window with all four widgets, drawn by one loop. The window is click-through
  *  except over the widgets; the Rust side toggles that from the rectangles reported here. The
  *  rectangles are measured again whenever the board, a widget, the window, its position or the
- *  pixel ratio changes. */
+ *  pixel ratio changes. The loop runs at the rate of the fastest animating widget; a slower one
+ *  (the weather pane, 30 fps) skips frames through its own gate. */
 export const widgetBoardScene: SceneFactory = (root, ctx) => {
   const slots: HTMLElement[] = [];
   const scenes: Scene[] = [];
   const force: boolean[] = []; // a scene asked for a frame while the loop was stopped
+  const gates: (FrameGate | null)[] = []; // for widgets that draw slower than the board's loop
   const isTauri = '__TAURI_INTERNALS__' in window;
   const reporter = isTauri ? createTauriHitReporter() : null;
   let gone = false;
@@ -54,7 +57,9 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
     root.append(slot);
     slots.push(slot);
     force.push(true); // everything draws once
-    scenes.push(make(slot, { requestFrames() { force[i] = true; ctx.requestFrames(); measure(); } }));
+    const scene = make(slot, { requestFrames() { force[i] = true; ctx.requestFrames(); measure(); } });
+    scenes.push(scene);
+    gates.push(scene.maxFps ? createFrameGate(scene.maxFps()) : null);
     ro.observe(slot);
     watchChildren(slot);
     mo.observe(slot, { childList: true });
@@ -91,11 +96,15 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
 
   return {
     wantsFrames: () => scenes.some((s) => s.wantsFrames()),
+    maxFps: () => fastestRate(scenes.map((s, i) => ({ animating: force[i] || s.wantsFrames(), maxFps: s.maxFps?.() }))),
     frame(dt, now) {
       let redrew = false; // a widget redrawn on request may have moved or gained elements
       scenes.forEach((s, i) => {
-        if (force[i]) { redrew = true; force[i] = false; s.frame(dt, now); }
-        else if (s.wantsFrames()) s.frame(dt, now);
+        if (force[i]) { redrew = true; force[i] = false; gates[i]?.reset(); s.frame(dt, now); }
+        else if (s.wantsFrames()) {
+          const d = gates[i] ? gates[i].step(dt) : dt;
+          if (d !== null) s.frame(d, now);
+        }
       });
       if (redrew) measure();
     },

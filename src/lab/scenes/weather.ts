@@ -3,6 +3,8 @@ import { setup, rr } from './canvas-util';
 import type { SceneFactory } from './types';
 
 const W = 240, H = 280;
+/** Rain behind a small pane looks just as natural at 30 frames a second, for half the work of 60. */
+const WEATHER_FPS = 30;
 const gx = 20, gy = 16, gw = 200, gh = 212;
 
 // Static wooden window frame, ported from the mockup, with a hole where the rain shows through.
@@ -53,6 +55,7 @@ export const weatherScene: SceneFactory = (root, ctx) => {
   if (!pane) stillCity(glass, gw, gh); // removed with the box
   return {
     wantsFrames: () => pane?.live ?? false,
+    maxFps: () => WEATHER_FPS,
     frame: (dt) => pane?.frame(dt),
     destroy: () => { pane?.destroy(); box.remove(); },
   };

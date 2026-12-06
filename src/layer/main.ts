@@ -63,10 +63,13 @@ if (parsed) {
       drawn = true;
       scene.frame(dt, now);
       if (!scene.wantsFrames()) loop.stop();
+      else loop.setMaxFps(cap());
     },
   });
+  // The layer's cap, lowered to what the scene needs (it may change while the scene runs).
+  const cap = (): number => Math.min(fps > 0 ? fps : 60, scene.maxFps?.() ?? 60);
   const tryStart = (): void => {
-    if (fps > 0 && visible && !loop.running) loop.start();
+    if (fps > 0 && visible && !loop.running) { loop.setMaxFps(cap()); loop.start(); }
   };
   // fps 0 means "drawn, then stopped": scenes that only draw from frame() need one call to show anything.
   const drawOnce = (): void => {
@@ -107,7 +110,7 @@ if (parsed) {
       fps = payload.fps;
       syncRunning();
       if (fps === 0) { loop.stop(); drawOnce(); return; }
-      loop.setMaxFps(fps);
+      loop.setMaxFps(cap());
       tryStart();
     });
     void listen<{ label: string; visible: boolean }>('visibility', ({ payload }) => {
