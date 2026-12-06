@@ -63,7 +63,7 @@ pub fn open_lab_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Widget slot size and spacing, in logical px. `src/lab/scenes/widgets-all.ts` repeats these and
+/// Widget slot size and spacing, in logical px. `src/scenes/widget-board.ts` repeats these and
 /// `widget_slots`; the checklist compares the two layouts, so keep them identical.
 const WIDGET_W: f64 = 240.0;
 const WIDGET_H: f64 = 280.0;
@@ -255,7 +255,7 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
             close_prefix(app, "w-").await?;
             match spec.widgets {
                 WidgetLayout::OneWindow => {
-                    open_layer(app, "w-all", "widgets-all", spec.fps, monitor_rect(&primary), spec.kind, &opts)?;
+                    open_layer(app, "w-all", "widget-board", spec.fps, monitor_rect(&primary), spec.kind, &opts)?;
                     made.push("w-all".to_string());
                 }
                 WidgetLayout::PerWindow => {

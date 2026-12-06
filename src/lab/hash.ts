@@ -1,5 +1,5 @@
 export const SCENES = ['rain-window', 'rain-gl', 'hourglass', 'weather', 'calendar', 'note', 'walker', 'walker-strip',
-  'widgets-all', 'still', 'glass-test'] as const;
+  'widget-board', 'still', 'glass-test'] as const;
 export type SceneName = typeof SCENES[number];
 
 export function parseLayerHash(hash: string): { scene: SceneName; fps: 0 | 30 | 60 } {

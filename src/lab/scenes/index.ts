@@ -7,7 +7,7 @@ import { calendarScene } from './calendar';
 import { noteScene } from './note';
 import { walkerScene } from './walker';
 import { walkerStripScene } from '../../scenes/walker-strip';
-import { widgetsAllScene } from './widgets-all';
+import { widgetBoardScene } from '../../scenes/widget-board';
 import { stillScene } from './still';
 import { glassTestScene } from './glass-test';
 
@@ -19,6 +19,6 @@ sceneFactories.calendar = calendarScene;
 sceneFactories.note = noteScene;
 sceneFactories.walker = walkerScene;
 sceneFactories['walker-strip'] = walkerStripScene;
-sceneFactories['widgets-all'] = widgetsAllScene;
+sceneFactories['widget-board'] = widgetBoardScene;
 sceneFactories.still = stillScene;
 sceneFactories['glass-test'] = glassTestScene;
