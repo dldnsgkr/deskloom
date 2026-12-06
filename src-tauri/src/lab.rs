@@ -3,6 +3,8 @@ use crate::layers::{AttachOptions, LayerKind, WinWidgetHost};
 use crate::stage::{self, LayerSpec};
 use crate::{clickthrough, diag, input, screens};
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
@@ -220,10 +222,31 @@ pub async fn lab_close(app: AppHandle, prefix: String) -> Result<(), String> {
     result
 }
 
+/// Which hit-rect reports get a diag line: the first one per label, then only a change in the number
+/// of rects. The walker reports about twice a second, which would push every other line out of the
+/// diag log within minutes.
+#[derive(Debug, Default)]
+struct HitRectLog { counts: HashMap<String, usize> }
+
+impl HitRectLog {
+    /// True if a report of `count` rects for `label` is logged; remembers the count.
+    fn should_log(&mut self, label: &str, count: usize) -> bool {
+        if self.counts.get(label) == Some(&count) { return false; }
+        self.counts.insert(label.to_string(), count);
+        true
+    }
+}
+
+static HIT_RECT_LOG: Mutex<Option<HitRectLog>> = Mutex::new(None);
+
 /// Widget rectangles of a click-through window, in physical screen px.
 #[tauri::command]
 pub fn lab_set_hit_rects(_app: AppHandle, label: String, rects: Vec<crate::geometry::Rect>) {
-    diag::log(format!("hit rects {label}: {}", rects.len()));
+    let log = {
+        let mut g = HIT_RECT_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(HitRectLog::default).should_log(&label, rects.len())
+    };
+    if log { diag::log(format!("hit rects {label}: {}", rects.len())); }
     clickthrough::set_rects(&label, rects);
 }
 
@@ -239,6 +262,17 @@ mod tests {
     use super::*;
     fn args(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
 
+    #[test] fn hit_rects_are_logged_first_per_label_then_only_when_the_count_changes() {
+        let mut log = HitRectLog::default();
+        assert!(log.should_log("ch", 1), "first report of the character");
+        assert!(!log.should_log("ch", 1), "the walker reports twice a second; same count, no line");
+        assert!(!log.should_log("ch", 1));
+        assert!(log.should_log("w-all", 4), "first report of another window");
+        assert!(log.should_log("ch", 0), "count changed");
+        assert!(!log.should_log("ch", 0));
+        assert!(log.should_log("ch", 1));
+        assert!(!log.should_log("w-all", 4));
+    }
     #[test] fn mockup_names_pick_a_panel() {
         assert_eq!(mockup_panel("mockup-a"), Some("a"));
         assert_eq!(mockup_panel("mockup-c"), Some("c"));
