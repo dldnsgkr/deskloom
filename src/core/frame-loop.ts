@@ -28,8 +28,12 @@ const TIMER_LEAD_MS = 3;
 /** A rAF served this soon after a timer asked for it, while its frame is still ahead, was served at
  *  once rather than at a refresh. */
 const SERVED_AT_ONCE_MS = 1;
-/** Gaps in a row between back-to-back rAFs taken before the refresh period is known. */
-const MEASURE_SAMPLES = 8;
+/** Gaps in a row between back-to-back rAFs that set the first period: their time over their count of
+ *  refreshes. A late rAF inside makes one gap long and the next short, which cancels out; the first and
+ *  the last gap must be within END_TOLERANCE_MS of the median (WebKit's 1 ms rounding: 13 and 14 for
+ *  13.33), so neither end of the span is late. */
+const MEASURE_SAMPLES = 16;
+const END_TOLERANCE_MS = 1;
 /** A longer gap is a stall (a busy page, a hidden window), not a refresh. */
 const MAX_SAMPLE_MS = 50;
 /** A gap off the period by more than this share is off; this many off gaps in a row mean the refresh
@@ -57,10 +61,11 @@ export function paceDivisor(refreshMs: number, maxFps: number): number {
  *
  * The refresh period comes from back-to-back rAFs (one asked for from the callback of the one before;
  * in WebKit only those are served at a refresh). WebKit rounds timestamps to 1 ms, so a single gap of a
- * 13.33 ms refresh reads 13 or 14: the period is the time over a span of refreshes, not one gap. It
- * starts from eight gaps in a row, each counted in refreshes by rounding against their median, and is
- * then taken over spans that at most double, so the refreshes in the span are never miscounted. Frames
- * fall on a grid laid from a refresh timestamp, so they stay on the refresh phase.
+ * 13.33 ms refresh reads 13 or 14, and stamps a rAF with the time its rendering update starts, late on
+ * a busy page. So the period is the time over a span of refreshes, not one gap: first over sixteen gaps
+ * in a row, counted in refreshes against their median, then over spans that at most double, so the
+ * refreshes in a span are never miscounted, each taken from the least late of the rAFs of a check. Frames fall on a grid laid from
+ * such a timestamp, so they stay on the refresh phase.
  *
  * When the next frame is more than a refresh away the loop does not ask for a rAF at every refresh
  * only to skip it: each skipped rAF still makes the engine run a rendering update (in WebKit also a
@@ -95,11 +100,15 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
   let span = 0; // refreshes between ref and the timestamp `period` was last taken from
   let n = 1; // refreshes per frame
   let prevAligned = -1; // time of the previous rAF if it was served at a refresh, else -1
-  const samples = new Float64Array(MEASURE_SAMPLES);
+  const samples = new Float64Array(MEASURE_SAMPLES); // the last gaps in a row, a ring
+  const sorted = new Float64Array(MEASURE_SAMPLES);
   let sampleCount = 0;
   let offInARow = 0;
   let checkLeft = 0; // back-to-back rAFs still wanted to check the period
   let nextCheck = 0; // when the next check is due
+  let bestLate = Infinity; // the least late rAF of the check under way: how late, when, which refresh
+  let bestAt = 0;
+  let bestK = 0;
 
   const interval = (): number => 1000 / maxFps;
   const onGrid = (t: number): number => ref + Math.round((t - ref) / period) * period;
@@ -112,58 +121,69 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
     planCheck();
   };
 
-  const medianOfSamples = (): number => {
-    // Insertion sort in place: runs once per measurement and allocates nothing.
-    for (let i = 1; i < MEASURE_SAMPLES; i++) {
+  const remeasure = (): void => {
+    period = 0; span = 0; sampleCount = 0; offInARow = 0; bestLate = Infinity;
+  };
+
+  /** The period from the gaps in the ring, MEASURE_SAMPLES in a row, unless an end of them is off. */
+  const measured = (now: number): boolean => {
+    // Insertion sort into a scratch array: runs once a refresh while measuring, allocates nothing.
+    for (let i = 0; i < MEASURE_SAMPLES; i++) {
       const v = samples[i];
       let j = i - 1;
-      while (j >= 0 && samples[j] > v) { samples[j + 1] = samples[j]; j--; }
-      samples[j + 1] = v;
+      while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; }
+      sorted[j + 1] = v;
     }
-    return (samples[MEASURE_SAMPLES / 2 - 1] + samples[MEASURE_SAMPLES / 2]) / 2;
+    const median = (sorted[MEASURE_SAMPLES / 2 - 1] + sorted[MEASURE_SAMPLES / 2]) / 2;
+    const newest = samples[(sampleCount - 1) % MEASURE_SAMPLES];
+    const oldest = samples[sampleCount % MEASURE_SAMPLES];
+    if (Math.abs(newest - median) > END_TOLERANCE_MS || Math.abs(oldest - median) > END_TOLERANCE_MS) return false;
+    let total = 0, refreshes = 0;
+    for (let i = 0; i < MEASURE_SAMPLES; i++) { total += samples[i]; refreshes += Math.round(samples[i] / median); }
+    if (refreshes < MEASURE_SAMPLES) return false;
+    setPeriod(total / refreshes, now, refreshes);
+    return true;
   };
 
-  const remeasure = (): void => {
-    period = 0; span = 0; sampleCount = 0; offInARow = 0;
+  /** The check under way is over: act on its least late rAF. */
+  const concludeCheck = (): void => {
+    const late = bestLate, at = bestAt, k = bestK;
+    bestLate = Infinity;
+    if (period === 0 || late === Infinity) return;
+    const inPhase = Math.abs(late) <= PHASE_SHARE * period;
+    if (inPhase && k > span && k <= 2 * span + CHECK_RAFS) {
+      // A longer span refines the period. Only up to double the last one: with the period off by at
+      // most a ms or two over `span` refreshes, rounding still counts the refreshes right.
+      setPeriod((at - ref) / k, ref, k);
+    } else if (!inPhase || k > 2 * span + CHECK_RAFS) {
+      // Out of phase, or too far to count the refreshes: lay the grid from here, check again in reach.
+      ref = at;
+      planCheck();
+    }
   };
 
-  /** A rAF asked for back to back was served at `now`, a refresh. */
-  const observe = (now: number): void => {
+  /** A rAF asked for back to back was served at `now`, at (or, on a busy page, after) a refresh. */
+  const observe = (now: number, inCheck: boolean): void => {
     const gap = prevAligned >= 0 ? now - prevAligned : -1;
     prevAligned = now;
     const valid = gap >= 0 && gap <= MAX_SAMPLE_MS;
-    if (period === 0 && !valid) { sampleCount = 0; return; } // a stall: the gaps in a row start again
-    if (valid) {
-      if (period === 0) {
-        samples[sampleCount++] = gap;
-        if (sampleCount < MEASURE_SAMPLES) return;
-        // The gaps cover the time since the first of them. Each, rounded against the median, is a
-        // whole number of refreshes (a dropped frame two; a late one and the early one after it add up).
-        const rough = medianOfSamples();
-        let total = 0;
-        let refreshes = 0;
-        for (let i = 0; i < MEASURE_SAMPLES; i++) { total += samples[i]; refreshes += Math.round(samples[i] / rough); }
+    if (period === 0) {
+      if (!valid) { sampleCount = 0; return; } // a stall: the gaps in a row start again
+      samples[sampleCount++ % MEASURE_SAMPLES] = gap;
+      if (sampleCount >= MEASURE_SAMPLES && measured(now)) {
         sampleCount = 0;
-        setPeriod(refreshes > 0 ? total / refreshes : rough, now, Math.max(refreshes, 1));
         if (last !== null) due = onGrid(last) + n * period;
-        return;
-      } else {
-        offInARow = Math.abs(gap / period - 1) > OFF_SHARE ? offInARow + 1 : 0;
-        if (offInARow >= OFF_IN_A_ROW) remeasure();
       }
+      return;
     }
-    if (period === 0) return;
+    if (valid) {
+      offInARow = Math.abs(gap / period - 1) > OFF_SHARE ? offInARow + 1 : 0;
+      if (offInARow >= OFF_IN_A_ROW) { remeasure(); return; }
+    }
+    if (!inCheck) return;
     const k = Math.round((now - ref) / period);
-    const inPhase = Math.abs(now - ref - k * period) <= PHASE_SHARE * period;
-    if (inPhase && k > span && k <= 2 * span + CHECK_RAFS) {
-      // A longer span refines the period. Only up to double the last one: with the period off by at
-      // most a ms over `span` refreshes, rounding still counts the refreshes right.
-      setPeriod((now - ref) / k, ref, k);
-    } else if (!inPhase || k > 2 * span + CHECK_RAFS) {
-      // Out of phase, or too far to count the refreshes: lay the grid from here, check again in reach.
-      ref = now;
-      planCheck();
-    }
+    const late = now - ref - k * period;
+    if (late < bestLate) { bestLate = late; bestAt = now; bestK = k; }
   };
 
   const draw = (now: number): void => {
@@ -205,10 +225,13 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
     const wasTimer = byTimer;
     try {
       if (backToBack) {
-        if (checkLeft > 0) checkLeft--;
-        observe(now);
+        const inCheck = checkLeft > 0;
+        if (inCheck) checkLeft--;
+        observe(now, inCheck);
+        if (inCheck && checkLeft === 0) concludeCheck();
       } else {
         prevAligned = -1; // served at once in WebKit: not a refresh
+        offInARow = 0; // off gaps count only in a row
       }
       if (last === null) {
         draw(now);
@@ -242,6 +265,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
       gen++;
       last = null;
       prevAligned = -1;
+      bestLate = Infinity;
       if (period === 0) sampleCount = 0;
       else checkLeft = CHECK_RAFS; // the window may have moved to another display while stopped
       schedule(false);
@@ -253,6 +277,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
       caf(handle);
       if (timer) { clearTimer(timer); timer = 0; }
       checkLeft = 0;
+      bestLate = Infinity;
     },
     setMaxFps(fps: number) {
       if (fps === maxFps) return;

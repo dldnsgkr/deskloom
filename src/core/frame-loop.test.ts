@@ -26,6 +26,18 @@ function fakeDisplay(immediate = false, quantum = 0) {
     rafCalls += cbs.length;
     cbs.forEach((cb) => cb(q(t)));
   };
+  /** Fires the timers due by t, each at its own time. */
+  const fire = (t: number): void => {
+    for (;;) {
+      let first: [number, { at: number; cb: () => void }] | undefined;
+      for (const e of timers) if (e[1].at <= t && (!first || e[1].at < first[1].at)) first = e;
+      if (!first) break;
+      timers.delete(first[0]);
+      clock = first[1].at;
+      first[1].cb();
+      if (immediate && !updatedSinceRefresh) serve(clock);
+    }
+  };
   return {
     raf: (cb: (t: number) => void) => { const id = nextId++; pending.set(id, cb); return id; },
     caf: (id: number) => { pending.delete(id); },
@@ -33,15 +45,7 @@ function fakeDisplay(immediate = false, quantum = 0) {
     clearTimer: (id: number) => { timers.delete(id); },
     now: () => q(clock),
     tick(t: number) {
-      for (;;) {
-        let first: [number, { at: number; cb: () => void }] | undefined;
-        for (const e of timers) if (e[1].at <= t && (!first || e[1].at < first[1].at)) first = e;
-        if (!first) break;
-        timers.delete(first[0]);
-        clock = first[1].at;
-        first[1].cb();
-        if (immediate && !updatedSinceRefresh) serve(clock);
-      }
+      fire(t);
       clock = t;
       updatedSinceRefresh = false;
       serve(t);
@@ -50,6 +54,15 @@ function fakeDisplay(immediate = false, quantum = 0) {
     busy(t: number) {
       for (const e of timers.values()) if (e.at < t) e.at = t;
       this.tick(t);
+    },
+    /** A refresh at t while the page is busy until t + late: its rAFs start (and are stamped) then. */
+    lateRefresh(t: number, late: number) {
+      fire(t);
+      for (const e of timers.values()) if (e.at < t + late) e.at = t + late;
+      fire(t + late);
+      clock = t + late;
+      updatedSinceRefresh = false;
+      serve(t + late);
     },
     get pending() { return pending.size; },
     get pendingTimers() { return timers.size; },
@@ -227,7 +240,7 @@ describe('createFrameLoop with timestamps rounded down to 1 ms (WebKit)', () => 
     }
     expectEven(settled, 75, 3, 2);
   });
-  it('counts a refresh dropped during the first measurement as two', () => {
+  it('does not let a refresh dropped during the first measurement skew the period', () => {
     const { r, times, loop } = setup(60, true, 1); loop.start();
     const p = 1000 / 75;
     for (let i = 0; i <= 4; i++) r.tick(i * p);
@@ -246,8 +259,35 @@ describe('createFrameLoop with timestamps rounded down to 1 ms (WebKit)', () => 
       r.busy((at + 4) * p);
       ticks(r, 75, 10000, (at + 5) * p);
       const settled = times.filter((t) => t >= 1000);
-      for (const t of settled) expect(Math.abs(t - Math.round(t / p) * p), `late at ${at}: frame at ${t}`).toBeLessThanOrEqual(2);
+      // 2.5 ms: the grid and the frame's own timestamp are each rounded down by up to 1 ms.
+      for (const t of settled) expect(Math.abs(t - Math.round(t / p) * p), `late at ${at}: frame at ${t}`).toBeLessThanOrEqual(2.5);
     }
+  });
+  // WebKit stamps a rAF with the time its rendering update starts: on a busy page that is late.
+  it('does not take a wrong period from a refresh served late during the first measurement', () => {
+    const { r, times, loop } = setup(30, true, 1); loop.start();
+    const p = 1000 / 75;
+    for (let i = 0; i <= 8; i++) r.tick(i * p);
+    r.lateRefresh(9 * p, 4); // the ninth back-to-back rAF starts 4 ms after its refresh
+    ticks(r, 75, 30000, 10 * p);
+    const settled = times.filter((t) => t >= 2000);
+    for (const t of settled) expect(Math.abs(t - Math.round(t / p) * p), `frame at ${t}`).toBeLessThanOrEqual(2);
+    expectEven(settled, 75, 3, 2);
+  });
+  it('keeps the period when refreshes are often served late', () => {
+    // Every seventh refresh is served 4 ms late, checks included.
+    const { r, times, loop } = setup(60, true, 1); loop.start();
+    const p = 1000 / 75;
+    for (let i = 0; i <= 75 * 60; i++) { if (i % 7 === 3) r.lateRefresh(i * p, 4); else r.tick(i * p); }
+    // A frame on a busy refresh is late with it; the others stay on the phase.
+    const settled = times.filter((t) => t >= 2000);
+    for (const t of settled) {
+      if (Math.round(t / p) % 7 === 3) continue;
+      expect(Math.abs(t - Math.round(t / p) * p), `frame at ${t}`).toBeLessThanOrEqual(2.5);
+    }
+    const g = gaps(settled);
+    // 7 ms: 4 ms late plus the rounding of the frame before; still far from one or three refreshes.
+    expect(g.filter((x) => Math.abs(x - 2 * p) > 7).length, 'gaps not two refreshes').toBe(0);
   });
   it('re-measures only now and then while doing so', () => {
     const { r, times, loop } = setup(60, true, 1); loop.start(); ticks(r, 75, 10000);
