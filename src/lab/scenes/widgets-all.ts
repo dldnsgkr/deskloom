@@ -5,6 +5,7 @@ import { weatherScene } from './weather';
 import { calendarScene } from './calendar';
 import { noteScene } from './note';
 import type { Scene, SceneFactory } from './types';
+import type { HitRect } from '../../core/hit-rect';
 
 import { widgetSlots, SLOT_W, SLOT_H } from './widget-slots';
 
@@ -12,7 +13,6 @@ import { widgetSlots, SLOT_W, SLOT_H } from './widget-slots';
 // the top-right corner and wrapping to a new column on the left (see widget-slots.ts).
 const WIDGETS = [hourglassScene, weatherScene, calendarScene, noteScene];
 
-interface HitRect { x: number; y: number; w: number; h: number }
 
 /** One big transparent window with all four widgets, drawn by one loop. The window is click-through
  *  except over the widgets; the Rust side toggles that from the rectangles reported here. */

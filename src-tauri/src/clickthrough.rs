@@ -1,6 +1,6 @@
-//! Click-through for the one-big-window widget layout: the window ignores the mouse except over the
-//! widgets. A 30Hz thread reads the global cursor and flips `set_ignore_cursor_events` only when the
-//! answer changes. Widget rectangles (physical screen px) come from the page via `lab_set_hit_rects`.
+//! Click-through for the big transparent windows (all widgets, the character strip): a window ignores the
+//! mouse except over its hit rectangles. One 30Hz thread reads the global cursor and flips `set_ignore_cursor_events`
+//! per window only when the answer changes. Rectangles (physical screen px) come from the page via `lab_set_hit_rects`.
 #![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 
 use crate::diag;
@@ -67,7 +67,45 @@ fn cursor_physical() -> Option<(i32, i32)> {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn cursor_physical() -> Option<(i32, i32)> { None }
 
-/// Starts the 30Hz watcher for `window`; it ends when the window is destroyed.
+struct Watched { label: String, window: WebviewWindow, state: IgnoreState, closed: Arc<AtomicBool> }
+
+/// The windows being watched and whether the polling thread is alive. One thread serves them all.
+struct Registry { items: Vec<Watched>, running: bool }
+
+static WATCHED: Mutex<Registry> = Mutex::new(Registry { items: Vec::new(), running: false });
+
+/// One polling pass: drops destroyed windows, then returns the windows whose ignore flag must change.
+/// `cursor` is the global cursor in physical px (None: unknown, so everything stays click-through).
+fn poll_once(reg: &mut Registry, cursor: Option<(i32, i32)>) -> Vec<(WebviewWindow, String, bool)> {
+    reg.items.retain(|w| !w.closed.load(Ordering::SeqCst));
+    let mut changes = Vec::new();
+    for w in reg.items.iter_mut() {
+        let over = cursor.is_some_and(|(x, y)| hit_any(x, y, &rects_of(&w.label)));
+        if let Some(ignore) = w.state.update(over) { changes.push((w.window.clone(), w.label.clone(), ignore)); }
+    }
+    changes
+}
+
+fn poll_loop() {
+    loop {
+        let cursor = cursor_physical();
+        let changes = {
+            let mut reg = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+            let changes = poll_once(&mut reg, cursor);
+            if reg.items.is_empty() { reg.running = false; diag::log("clickthrough: thread stopped"); return; }
+            changes
+        };
+        // Outside the lock: set_ignore_cursor_events waits for the main thread.
+        for (window, label, ignore) in changes {
+            diag::log(format!("clickthrough {label}: ignore_cursor_events={ignore}"));
+            let _ = window.set_ignore_cursor_events(ignore);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Starts watching `window` (a second call for another window joins the same 30Hz thread); the
+/// window is dropped from the watch when it is destroyed.
 pub fn start(window: WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
@@ -87,21 +125,16 @@ pub fn start(window: WebviewWindow) {
             if matches!(e, tauri::WindowEvent::Destroyed) { closed.store(true, Ordering::SeqCst); }
         });
     }
-    let spawned = std::thread::Builder::new().name(format!("clickthrough-{label}")).spawn(move || {
-        let mut state = IgnoreState::new();
-        diag::log(format!("clickthrough {label}: started"));
-        while !closed.load(Ordering::SeqCst) {
-            // No reading (e.g. before the first screen update): keep the window click-through.
-            let over = cursor_physical().is_some_and(|(x, y)| hit_any(x, y, &rects_of(&label)));
-            if let Some(ignore) = state.update(over) {
-                diag::log(format!("clickthrough {label}: ignore_cursor_events={ignore}"));
-                if window.set_ignore_cursor_events(ignore).is_err() && closed.load(Ordering::SeqCst) { break; }
-            }
-            std::thread::sleep(POLL);
-        }
-        diag::log(format!("clickthrough {label}: stopped"));
-    });
-    if let Err(e) = spawned { diag::log(format!("clickthrough: thread failed: {e}")); }
+    let mut reg = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    // A reopened window with the same label replaces its dead predecessor.
+    reg.items.retain(|w| w.label != label);
+    reg.items.push(Watched { label: label.clone(), window, state: IgnoreState::new(), closed });
+    diag::log(format!("clickthrough {label}: started"));
+    if reg.running { return; }
+    match std::thread::Builder::new().name("clickthrough".to_string()).spawn(poll_loop) {
+        Ok(_) => reg.running = true,
+        Err(e) => diag::log(format!("clickthrough: thread failed: {e}")),
+    }
 }
 
 #[cfg(test)]

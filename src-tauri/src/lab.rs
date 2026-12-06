@@ -101,6 +101,16 @@ fn logical_rect(r: Rect) -> (f64, f64, f64, f64) {
     (r.x as f64 / s, r.y as f64 / s, r.w as f64 / s, r.h as f64 / s)
 }
 
+/// Height of the character strip, logical px. `src/scenes/walker-strip.ts` fits the sprite and its jump inside it.
+const STRIP_H: f64 = 160.0;
+
+/// The strip along the bottom of a work area (physical px): its full width, `STRIP_H` logical px
+/// tall (never taller than the area).
+fn strip_rect(area_x: i32, area_y: i32, area_w: u32, area_h: u32, scale: f64) -> Rect {
+    let h = ((STRIP_H * scale).round() as u32).min(area_h);
+    Rect { x: area_x, y: area_y + (area_h - h) as i32, w: area_w, h, scale }
+}
+
 /// Moves a new, hidden layer window to `rect`.
 #[cfg(target_os = "macos")]
 fn place(win: &tauri::WebviewWindow, rect: Rect) -> Result<(), String> {
@@ -193,7 +203,7 @@ fn open_layer(app: &AppHandle, label: &str, scene: &str, fps: u8, rect: Rect, ki
     }
     // Before show(), so the first occlusion report (hidden -> visible) is not missed.
     if let Err(e) = watch::track(&win) { diag::log(format!("watch {label} failed: {e}")); }
-    if label == "w-all" { clickthrough::start(win.clone()); }
+    if label == "w-all" || label == "ch" { clickthrough::start(win.clone()); }
     win.show().map_err(|e| e.to_string())
 }
 
@@ -265,13 +275,10 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
         }
         LayerKind::Character => {
             close_prefix(app, "ch").await?;
-            let s = primary.scale_factor();
-            // work_area() excludes the menu bar / taskbar.
+            // work_area() excludes the menu bar / Dock / taskbar.
             let wa = primary.work_area();
-            let area = Rect { x: wa.position.x, y: wa.position.y, w: wa.size.width, h: wa.size.height, scale: s };
-            let side = (96.0 * s).round() as u32;
-            let rect = Rect { x: area.x, y: area.y + area.h as i32 - side as i32, w: side, h: side, scale: s };
-            open_layer(app, "ch", "walker", spec.fps, rect, spec.kind, &opts)?;
+            let rect = strip_rect(wa.position.x, wa.position.y, wa.size.width, wa.size.height, primary.scale_factor());
+            open_layer(app, "ch", "walker-strip", spec.fps, rect, spec.kind, &opts)?;
             made.push("ch".to_string());
         }
     }
@@ -419,6 +426,16 @@ mod tests {
         assert_eq!(logical_rect(r(2464, 80, 480, 560, 2.0)), (1232.0, 40.0, 240.0, 280.0));
         // A bad scale never divides by zero.
         assert_eq!(logical_rect(r(10, 20, 30, 40, 0.0)), (10.0, 20.0, 30.0, 40.0));
+    }
+    #[test] fn strip_sits_on_the_bottom_of_the_work_area() {
+        // 2560x1080 at 1x with a 25 px menu bar on top.
+        assert_eq!(strip_rect(0, 25, 2560, 1055, 1.0), r(0, 920, 2560, 160, 1.0));
+        // Retina MacBook: 3024x1964 px, menu bar 74 px, Dock 0 -> strip is 320 px tall.
+        assert_eq!(strip_rect(0, 74, 3024, 1890, 2.0), r(0, 1644, 3024, 320, 2.0));
+        // A work area left of the origin keeps its x.
+        assert_eq!(strip_rect(-1920, 0, 1920, 1040, 1.0), r(-1920, 880, 1920, 160, 1.0));
+        // A tiny area is never exceeded.
+        assert_eq!(strip_rect(0, 0, 800, 100, 1.0), r(0, 0, 800, 100, 1.0));
     }
     #[test] fn screen_rect_keeps_physical_pixels() {
         assert_eq!(r(-1920, 0, 1920, 1080, 1.5).screen(), crate::geometry::Rect { x: -1920, y: 0, w: 1920, h: 1080 });
