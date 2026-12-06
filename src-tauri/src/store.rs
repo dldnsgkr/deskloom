@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[allow(dead_code)]
 pub const SETTINGS_FILE: &str = "settings.json";
@@ -23,7 +24,7 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { version: 1, autostart: true, character: true } }
+    fn default() -> Self { Settings { version: CURRENT_VERSION, autostart: true, character: true } }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,43 +47,55 @@ pub struct StageState {
 
 impl Default for StageState {
     fn default() -> Self {
-        StageState { version: 1, background: Background::Reactive { id: "rain".into() }, widgets_on: true }
+        StageState { version: CURRENT_VERSION, background: Background::Reactive { id: "rain".into() }, widgets_on: true }
     }
 }
 
+/// Version this build writes and fully understands.
+pub const CURRENT_VERSION: u32 = 1;
+
 /// Reads `<dir>/<name>`; any problem yields the defaults.
-/// A file that does not parse is moved to `<name>.bad`. A file written by a newer build
-/// (greater `version`) that still parses is read as far as possible and left alone.
+/// A file that is not valid JSON, or does not fit the shape of this version, is moved to
+/// `<name>.bad`. A file written by a newer build (greater `version`) is left untouched even
+/// when this build cannot read it.
 #[allow(dead_code)] // first caller arrives with the stage startup
 pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
     let path = dir.join(name);
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return T::default(),
         Err(e) => {
             diag::log(format!("store: cannot read {}: {e}", path.display()));
             return T::default();
         }
     };
-    match serde_json::from_str::<T>(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            let bad = dir.join(format!("{name}.bad"));
-            match fs::rename(&path, &bad) {
-                Ok(()) => diag::log(format!("store: {} is broken ({e}); moved to {}", path.display(), bad.display())),
-                Err(re) => diag::log(format!("store: {} is broken ({e}); could not move it aside: {re}", path.display())),
-            }
-            T::default()
-        }
+    let err = match serde_json::from_slice::<T>(&bytes) {
+        Ok(v) => return v,
+        Err(e) => e,
+    };
+    let newer = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("version").and_then(|n| n.as_u64()))
+        .is_some_and(|n| n > u64::from(CURRENT_VERSION));
+    if newer {
+        diag::log(format!("store: {} comes from a newer version and cannot be read ({err}); left as is", path.display()));
+        return T::default();
     }
+    let bad = dir.join(format!("{name}.bad"));
+    match fs::rename(&path, &bad) {
+        Ok(()) => diag::log(format!("store: {} is broken ({err}); moved to {}", path.display(), bad.display())),
+        Err(re) => diag::log(format!("store: {} is broken ({err}); could not move it aside: {re}", path.display())),
+    }
+    T::default()
 }
 
 /// Writes `<dir>/<name>` through a temp file and a rename, creating the folder if needed.
 #[allow(dead_code)] // first caller arrives with the stage startup
 pub fn save<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
     let json = serde_json::to_string_pretty(value).map_err(|e| format!("serialize {name}: {e}"))?;
     fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!("{name}.tmp"));
+    let tmp = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     let target = dir.join(name);
     let written = (|| {
         let mut f = fs::File::create(&tmp)?;
@@ -102,7 +115,6 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -189,5 +201,66 @@ mod tests {
         assert_eq!(load::<Settings>(&t.0, "settings.json"), Settings::default());
         assert!(t.0.join("settings.json").is_dir());
         assert!(!t.0.join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn a_newer_file_with_a_changed_shape_is_left_alone() {
+        let t = TempDir::new();
+        let text = "{\"version\":2,\"background\":{\"kind\":\"video\",\"id\":\"x\"}}";
+        fs::write(t.0.join("state.json"), text).unwrap();
+        assert_eq!(load::<StageState>(&t.0, "state.json"), StageState::default());
+        assert_eq!(fs::read_to_string(t.0.join("state.json")).unwrap(), text);
+        assert!(!t.0.join("state.json.bad").exists());
+    }
+
+    #[test]
+    fn a_current_file_with_an_unknown_background_kind_is_broken() {
+        let t = TempDir::new();
+        fs::write(t.0.join("state.json"), "{\"version\":1,\"background\":{\"kind\":\"video\",\"id\":\"x\"}}").unwrap();
+        assert_eq!(load::<StageState>(&t.0, "state.json"), StageState::default());
+        assert!(t.0.join("state.json.bad").exists());
+        assert!(!t.0.join("state.json").exists());
+    }
+
+    #[test]
+    fn a_file_cut_inside_a_multibyte_character_is_broken() {
+        let t = TempDir::new();
+        let full = "{\"version\":1,\"background\":{\"kind\":\"still\",\"id\":\"\u{c0c9}\u{c0c1}\"}}".as_bytes().to_vec();
+        let cut = full.iter().position(|&b| b == 0xec).unwrap() + 1;
+        fs::write(t.0.join("state.json"), &full[..cut]).unwrap();
+        assert_eq!(load::<StageState>(&t.0, "state.json"), StageState::default());
+        assert!(t.0.join("state.json.bad").exists());
+    }
+
+    #[test]
+    fn an_empty_file_is_broken() {
+        let t = TempDir::new();
+        fs::write(t.0.join("settings.json"), "").unwrap();
+        assert_eq!(load::<Settings>(&t.0, "settings.json"), Settings::default());
+        assert!(t.0.join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn a_wrong_value_type_at_version_one_is_broken() {
+        let t = TempDir::new();
+        fs::write(t.0.join("settings.json"), "{\"version\":1,\"autostart\":3}").unwrap();
+        assert_eq!(load::<Settings>(&t.0, "settings.json"), Settings::default());
+        assert!(t.0.join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn an_older_bad_file_is_overwritten() {
+        let t = TempDir::new();
+        fs::write(t.0.join("settings.json.bad"), "old").unwrap();
+        fs::write(t.0.join("settings.json"), "{broken").unwrap();
+        let _ = load::<Settings>(&t.0, "settings.json");
+        assert_eq!(fs::read_to_string(t.0.join("settings.json.bad")).unwrap(), "{broken");
+    }
+
+    #[test]
+    fn camel_case_keys_are_read_from_raw_json() {
+        let t = TempDir::new();
+        fs::write(t.0.join("state.json"), "{\"version\":1,\"widgetsOn\":false}").unwrap();
+        assert!(!load::<StageState>(&t.0, "state.json").widgets_on);
     }
 }
