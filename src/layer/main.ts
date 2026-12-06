@@ -57,20 +57,29 @@ if (parsed) {
   let visible = true;
   let scene: Scene;
   let drawn = false; // scene.frame has run at least once
+  let loopFps = fps === 0 ? 60 : fps; // the cap the loop runs at
   const loop = createFrameLoop({
-    maxFps: fps === 0 ? 60 : fps,
+    maxFps: loopFps,
     onFrame: (dt, now) => {
       drawn = true;
       scene.frame(dt, now);
       if (!scene.wantsFrames()) loop.stop();
-      else loop.setMaxFps(cap());
+      else applyCap();
     },
   });
-  // The layer's cap, lowered to what the scene needs (it may change while the scene runs).
-  const cap = (): number => Math.min(fps > 0 ? fps : 60, scene.maxFps?.() ?? 60);
-  const tryStart = (): void => {
-    if (fps > 0 && visible && !loop.running) { loop.setMaxFps(cap()); loop.start(); }
+  // The layer's cap, lowered to what the scene needs; that may change while the scene runs, so it is
+  // applied after every frame and whenever the scene asks for frames. `scene` is still unset while its
+  // factory runs, and a scene may ask for frames from there.
+  const applyCap = (): void => {
+    const cap = Math.min(fps > 0 ? fps : 60, scene?.maxFps?.() ?? 60);
+    if (cap !== loopFps) { loopFps = cap; loop.setMaxFps(cap); }
   };
+  const tryStart = (): void => {
+    if (fps > 0 && visible && !loop.running) { applyCap(); loop.start(); }
+  };
+  // A woken part may need a faster rate than the running loop has (a widget starting at 60 while the
+  // board runs at 30): raise it now rather than a frame late.
+  const requestFrames = (): void => { applyCap(); tryStart(); };
   // fps 0 means "drawn, then stopped": scenes that only draw from frame() need one call to show anything.
   const drawOnce = (): void => {
     if (drawn) return;
@@ -78,7 +87,7 @@ if (parsed) {
     scene.frame(0, performance.now());
   };
   const factory = sceneFactories[sceneName];
-  const ctx = { requestFrames: tryStart };
+  const ctx = { requestFrames };
   scene = factory ? factory(root, ctx) : placeholder(sceneName);
   const syncRunning = (): void => scene.setRunning?.(fps > 0 && visible);
   syncRunning();
@@ -110,7 +119,7 @@ if (parsed) {
       fps = payload.fps;
       syncRunning();
       if (fps === 0) { loop.stop(); drawOnce(); return; }
-      loop.setMaxFps(cap());
+      applyCap();
       tryStart();
     });
     void listen<{ label: string; visible: boolean }>('visibility', ({ payload }) => {

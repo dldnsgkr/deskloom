@@ -24,7 +24,7 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
   const slots: HTMLElement[] = [];
   const scenes: Scene[] = [];
   const force: boolean[] = []; // a scene asked for a frame while the loop was stopped
-  const gates: (FrameGate | null)[] = []; // for widgets that draw slower than the board's loop
+  const gates: (FrameGate | null)[] = []; // for widgets that set their own rate (maxFps)
   const isTauri = '__TAURI_INTERNALS__' in window;
   const reporter = isTauri ? createTauriHitReporter() : null;
   let gone = false;
@@ -59,7 +59,7 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
     force.push(true); // everything draws once
     const scene = make(slot, { requestFrames() { force[i] = true; ctx.requestFrames(); measure(); } });
     scenes.push(scene);
-    gates.push(scene.maxFps ? createFrameGate(scene.maxFps()) : null);
+    gates.push(scene.maxFps ? createFrameGate() : null);
     ro.observe(slot);
     watchChildren(slot);
     mo.observe(slot, { childList: true });
@@ -95,17 +95,23 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
   }
 
   return {
-    wantsFrames: () => scenes.some((s) => s.wantsFrames()),
-    maxFps: () => fastestRate(scenes.map((s, i) => ({ animating: force[i] || s.wantsFrames(), maxFps: s.maxFps?.() }))),
+    // Called on every frame: plain loops, so nothing is allocated per frame.
+    wantsFrames() {
+      for (let i = 0; i < scenes.length; i++) if (scenes[i].wantsFrames()) return true;
+      return false;
+    },
+    maxFps: () => fastestRate(scenes, force),
     frame(dt, now) {
       let redrew = false; // a widget redrawn on request may have moved or gained elements
-      scenes.forEach((s, i) => {
+      for (let i = 0; i < scenes.length; i++) {
+        const s = scenes[i];
         if (force[i]) { redrew = true; force[i] = false; gates[i]?.reset(); s.frame(dt, now); }
         else if (s.wantsFrames()) {
-          const d = gates[i] ? gates[i].step(dt) : dt;
+          const gate = gates[i];
+          const d = gate && s.maxFps ? gate.step(dt, s.maxFps()) : dt;
           if (d !== null) s.frame(d, now);
         }
-      });
+      }
       if (redrew) measure();
     },
     destroy() {
