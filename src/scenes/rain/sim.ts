@@ -7,13 +7,18 @@ export const MAX_DROPS = 160;
 export const MAX_INSTANCES = 512;
 export const MAX_WIPES = 40;
 
+/** Bits of `RainSim.flags`. */
+export const SLIDE = 1, TRAIL = 2;
+const DEAD = 4;
 /** Drops at or above this radius are drawn as lenses, smaller ones as tiny dots. */
 const LENS_MIN_R = 1.3;
-const SLIDE = 1, TRAIL = 2, DEAD = 4;
 
 export interface Wipe { x: number; y: number; r: number; age: number }
 export interface RainSim {
   drops: Float32Array; // x, y, r, kind per drop; kind 0 = tiny, 1 = lens
+  flags: Uint8Array; // per drop: SLIDE while it runs down the pane, TRAIL for a bead left behind one
+  vy: Float32Array; // per drop: speed down the pane in CSS px/s
+  born: Float64Array; // per drop: order of creation, unique and increasing
   count: number;
   flash: number; // lightning, 0..1
   wipes: Wipe[]; // oldest first
@@ -38,22 +43,30 @@ export function createRainSim(opts: { width: number; height: number; random?: ()
   const trailT = new Float32Array(MAX_INSTANCES);
   const wob = new Float32Array(MAX_INSTANCES);
   const flags = new Uint8Array(MAX_INSTANCES);
+  const born = new Float64Array(MAX_INSTANCES);
+  let births = 0;
   const regions: Region[] = [];
 
-  const sim: RainSim = { drops, count: 0, flash: 0, wipes: regions, step, wipe };
+  const sim: RainSim = { drops, flags, vy, born, count: 0, flash: 0, wipes: regions, step, wipe };
 
   const put = (i: number, x: number, y: number, r: number, trail: boolean): void => {
     drops[i * 4] = x; drops[i * 4 + 1] = y; drops[i * 4 + 2] = r; drops[i * 4 + 3] = r < LENS_MIN_R ? 0 : 1;
-    vy[i] = 0; trailT[i] = 0; wob[i] = trail ? 0 : rand(0, 6); flags[i] = trail ? TRAIL : 0;
+    vy[i] = 0; trailT[i] = 0; wob[i] = trail ? 0 : rand(0, 6); flags[i] = trail ? TRAIL : 0; born[i] = births++;
   };
-  /** Adds a drop. When the buffer is full the smallest drop goes, which may be the new one. */
+  /**
+   * Adds a drop. When the buffer is full it takes a dead drop's slot, else the oldest resting trail
+   * bead's, so sliding drops keep leaving beads. Without beads the smallest drop goes, maybe the new one.
+   */
   const add = (x: number, y: number, r: number, trail: boolean): void => {
     if (sim.count < MAX_INSTANCES) { put(sim.count++, x, y, r, trail); return; }
-    let k = -1, kr = r;
+    let bead = -1, small = -1, smallR = r;
     for (let i = 0; i < sim.count; i++) {
-      const ri = flags[i] & DEAD ? -1 : drops[i * 4 + 2];
-      if (ri < kr) { kr = ri; k = i; }
+      const f = flags[i];
+      if (f & DEAD) { put(i, x, y, r, trail); return; }
+      if ((f & (TRAIL | SLIDE)) === TRAIL) { if (bead < 0 || born[i] < born[bead]) bead = i; }
+      else if (drops[i * 4 + 2] < smallR) { smallR = drops[i * 4 + 2]; small = i; }
     }
+    const k = bead >= 0 ? bead : small;
     if (k >= 0) put(k, x, y, r, trail);
   };
   const spawn = (x = rand(0, W), y = rand(-4, H * 0.9)): void => {
@@ -70,7 +83,7 @@ export function createRainSim(opts: { width: number; height: number; random?: ()
       if (flags[i] & DEAD || drops[i * 4 + 1] >= H + 12) continue;
       if (n !== i) {
         drops.copyWithin(n * 4, i * 4, i * 4 + 4);
-        vy[n] = vy[i]; trailT[n] = trailT[i]; wob[n] = wob[i]; flags[n] = flags[i];
+        vy[n] = vy[i]; trailT[n] = trailT[i]; wob[n] = wob[i]; flags[n] = flags[i]; born[n] = born[i];
       }
       drops[n * 4 + 3] = drops[n * 4 + 2] < LENS_MIN_R ? 0 : 1;
       n++;

@@ -6,6 +6,9 @@ import { createRainSim, WIPE_RADIUS } from './sim';
 
 /** Canvas resolution relative to the screen's (capped at 2x); to be settled by measurement (plan 2, Task 4). */
 const RENDER_SCALE = 1;
+/** The city textures' resolution relative to the canvas: drops show the sharp city shrunk five times
+ *  and the blurred one is soft, so half per axis looks the same. */
+const CITY_SCALE = 0.5;
 const MICRO_TILE = 512; // condensation tile side, in texels
 
 const COLS = ['rgba(255,176,90,A)', 'rgba(255,176,90,A)', 'rgba(255,214,140,A)', 'rgba(255,110,80,A)',
@@ -103,13 +106,13 @@ export const rainGlScene: SceneFactory = (root, sceneCtx) => {
   if (!gl) return stillCity(root, W, H, scale, lights);
 
   const build = (): RainGl => {
-    const [sharp, sx] = canvas2d(W, H, scale);
-    const [blur, bx] = canvas2d(W, H, scale);
+    const [sharp, sx] = canvas2d(W, H, scale * CITY_SCALE);
+    const [blur, bx] = canvas2d(W, H, scale * CITY_SCALE);
     paintCity(sx, W, H, lights, false);
     paintCity(bx, W, H, lights, true);
     const micro = paintMicro(scale, microDensity);
     try {
-      return createRainGl(gl, { width: W, height: H, scale, microTile: MICRO_TILE / scale }, { sharp, blur, micro });
+      return createRainGl(gl, { width: W, height: H, microTile: MICRO_TILE / scale }, { sharp, blur, micro });
     } finally {
       // The textures hold the pixels now; drop the canvases' own copies.
       for (const c of [sharp, blur, micro]) { c.width = 0; c.height = 0; }
@@ -125,20 +128,31 @@ export const rainGlScene: SceneFactory = (root, sceneCtx) => {
   }
 
   const sim = createRainSim({ width: W, height: H });
-  const onLost = (e: Event): void => {
+  let still: Scene | null = null; // the restored context could not be used
+  const release = (): void => {
+    canvas.removeEventListener('webglcontextlost', onLost);
+    canvas.removeEventListener('webglcontextrestored', onRestored);
+    renderer?.dispose();
+    renderer = null;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    canvas.remove();
+  };
+  function onLost(e: Event): void {
     e.preventDefault(); // allows the browser to restore the context
     renderer = null;
-  };
-  const onRestored = (): void => {
+  }
+  function onRestored(): void {
     try {
       renderer = build();
     } catch (e) {
       console.error(e);
+      release();
+      still = stillCity(root, W, H, scale, lights);
       return;
     }
-    renderer.draw(sim); // a paused layer gets no frame() call to repaint it
+    renderer.draw(sim, 0); // a paused layer gets no frame() call to repaint it
     sceneCtx.requestFrames();
-  };
+  }
   canvas.addEventListener('webglcontextlost', onLost);
   canvas.addEventListener('webglcontextrestored', onRestored);
   root.append(canvas);
@@ -148,16 +162,11 @@ export const rainGlScene: SceneFactory = (root, sceneCtx) => {
     frame(dt) {
       if (!renderer) return;
       sim.step(dt);
-      renderer.draw(sim);
+      renderer.draw(sim, dt);
     },
     pointer(p, local) { if (p.overDesktop) sim.wipe(local.x, local.y, WIPE_RADIUS); },
     destroy() {
-      canvas.removeEventListener('webglcontextlost', onLost);
-      canvas.removeEventListener('webglcontextrestored', onRestored);
-      renderer?.dispose();
-      renderer = null;
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
-      canvas.remove();
+      if (still) still.destroy(); else release();
     },
   };
 };
