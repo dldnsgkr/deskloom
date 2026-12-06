@@ -28,6 +28,27 @@ pub fn reason_change(label: &str, last: &mut Option<&'static str>, reason: &'sta
     Some(Visibility { label: label.to_string(), visible: reason == "visible", reason })
 }
 
+/// What a page gets when it asks for its current state (`visibility_state`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct VisibilityState { pub visible: bool, pub reason: &'static str }
+
+/// The state for the last decided reason; a layer nobody has decided yet counts as visible.
+pub fn state_for(reason: Option<&'static str>) -> VisibilityState {
+    let reason = reason.unwrap_or("visible");
+    VisibilityState { visible: reason == "visible", reason }
+}
+
+/// Pages ask for their state when they load: an event sent before their listener existed is lost.
+#[tauri::command]
+pub fn visibility_state(label: String) -> VisibilityState {
+    #[cfg(target_os = "macos")]
+    { state_for(macos::decided(&label)) }
+    #[cfg(windows)]
+    { state_for(self::windows::decided(&label)) }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    { let _ = label; state_for(None) }
+}
+
 mod cover;
 
 #[cfg(target_os = "macos")]
@@ -67,6 +88,12 @@ mod tests {
         assert_eq!(reason_change("w-note", &mut last, "occluded"),
             Some(Visibility { label: "w-note".into(), visible: false, reason: "occluded" }));
         assert_eq!(reason_change("w-note", &mut last, "occluded"), None);
+    }
+    #[test] fn state_answers_from_the_last_reason_and_defaults_to_visible() {
+        assert_eq!(state_for(None), VisibilityState { visible: true, reason: "visible" });
+        assert_eq!(state_for(Some("occluded")), VisibilityState { visible: false, reason: "occluded" });
+        assert_eq!(state_for(Some("fullscreen")), VisibilityState { visible: false, reason: "fullscreen" });
+        assert_eq!(serde_json::to_string(&state_for(Some("occluded"))).unwrap(), r#"{"visible":false,"reason":"occluded"}"#);
     }
     #[test] fn serializes_as_the_common_interface() {
         let v = Visibility { label: "ch".into(), visible: false, reason: "occluded" };

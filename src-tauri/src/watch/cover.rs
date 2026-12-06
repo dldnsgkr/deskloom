@@ -10,34 +10,67 @@ const MENU_BAR_LAYER: i32 = 24;
 /// Translucent windows (blur, dimmed overlays) leave the desktop visible behind them.
 const MIN_COVER_ALPHA: f64 = 0.99;
 
+/// What kind of process owns a window, as far as covering goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Owner { Normal, Dock, Overlay }
+
+/// Processes that own windows which are not ordinary apps' windows, by bundle identifier (never by the
+/// localized name). The Dock keeps a bar-sized window at layer 20 and only covers the desktop while it
+/// spans a whole screen (Mission Control). The notification overlay owns transparent windows as large
+/// as a screen at layer 0..23; nothing it shows is a cover.
+const SPECIAL_OWNERS: [(&str, Owner); 2] = [
+    ("com.apple.dock", Owner::Dock),
+    ("com.apple.notificationcenterui", Owner::Overlay),
+];
+
+pub fn owner_of_bundle(bundle_id: &str) -> Owner {
+    SPECIAL_OWNERS.iter().find(|(id, _)| *id == bundle_id).map_or(Owner::Normal, |&(_, o)| o)
+}
+
 /// One entry of `CGWindowListCopyWindowInfo`; `bounds` is in top-left global points.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CgWindow { pub layer: i32, pub alpha: f64, pub pid: i32, pub bounds: Rect, pub owner: String }
+pub struct CgWindow { pub layer: i32, pub alpha: f64, pub pid: i32, pub bounds: Rect, pub owner: String, pub kind: Owner }
+
+/// The checks that need no bounds, so the fetch can skip a window before parsing them.
+pub fn may_cover(layer: i32, alpha: f64, pid: i32, our_pid: i32) -> bool {
+    (0..MENU_BAR_LAYER).contains(&layer) && alpha >= MIN_COVER_ALPHA && pid != our_pid
+}
 
 /// Our own layers sit below layer 0 and the desktop icons far below it, so "can cover" needs no z-order.
-pub fn can_cover(w: &CgWindow, our_pid: i32) -> bool {
-    (0..MENU_BAR_LAYER).contains(&w.layer) && w.alpha >= MIN_COVER_ALPHA && w.pid != our_pid
-        && w.bounds.w > 0 && w.bounds.h > 0
+/// `screens` are the full screen frames in the same space as `bounds`.
+pub fn can_cover(w: &CgWindow, our_pid: i32, screens: &[Rect]) -> bool {
+    if !may_cover(w.layer, w.alpha, w.pid, our_pid) || w.bounds.w <= 0 || w.bounds.h <= 0 { return false; }
+    match w.kind {
+        Owner::Normal => true,
+        Owner::Overlay => false,
+        Owner::Dock => screens.iter().any(|s| geometry::covers_monitor(w.bounds, *s)),
+    }
 }
 
 /// True if the windows that can cover together contain all of `target`. An empty target is never covered
 /// (an unplaced window must not be reported as hidden).
-pub fn covered(target: Rect, windows: &[CgWindow], our_pid: i32) -> bool {
+fn covered(target: Rect, windows: &[CgWindow], our_pid: i32, screens: &[Rect]) -> bool {
     if target.w <= 0 || target.h <= 0 { return false; }
-    let rects: Vec<Rect> = windows.iter().filter(|w| can_cover(w, our_pid)).map(|w| w.bounds).collect();
+    let rects: Vec<Rect> = windows.iter().filter(|w| can_cover(w, our_pid, screens)).map(|w| w.bounds).collect();
     geometry::is_fully_covered(target, &rects)
 }
 
-/// "<owner> at x,y wxh, ... (area x,y wxh)" for the covering windows that overlap `target`, at most 8.
-pub fn describe_covers(target: Rect, windows: &[CgWindow], our_pid: i32) -> String {
+/// True if every part of a layer (one per screen it touches) is covered. No parts is never covered.
+pub fn covered_all(targets: &[Rect], windows: &[CgWindow], our_pid: i32, screens: &[Rect]) -> bool {
+    !targets.is_empty() && targets.iter().all(|t| covered(*t, windows, our_pid, screens))
+}
+
+/// "<owner> at x,y wxh, ... (area x,y wxh)" for the covering windows that overlap `targets`, at most 8.
+pub fn describe_covers(targets: &[Rect], windows: &[CgWindow], our_pid: i32, screens: &[Rect]) -> String {
     let hits: Vec<String> = windows.iter()
-        .filter(|w| can_cover(w, our_pid) && geometry::intersects(w.bounds, target))
+        .filter(|w| can_cover(w, our_pid, screens) && targets.iter().any(|t| geometry::intersects(w.bounds, *t)))
         .map(|w| format!("{} at {},{} {}x{}", w.owner, w.bounds.x, w.bounds.y, w.bounds.w, w.bounds.h))
         .collect();
     let more = hits.len().saturating_sub(8);
     let mut s = hits.into_iter().take(8).collect::<Vec<_>>().join(", ");
     if more > 0 { s.push_str(&format!(", and {more} more")); }
-    format!("{s} (area {},{} {}x{})", target.x, target.y, target.w, target.h)
+    let areas: Vec<String> = targets.iter().map(|t| format!("{},{} {}x{}", t.x, t.y, t.w, t.h)).collect();
+    format!("{s} (area {})", areas.join("; "))
 }
 
 /// A Cocoa rect (bottom-left origin, y up, on the primary screen's coordinate space) as a CG rect
@@ -55,7 +88,11 @@ mod tests {
 
     const OURS: i32 = 100;
     fn r(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x, y, w, h } }
-    fn win(layer: i32, alpha: f64, pid: i32, bounds: Rect) -> CgWindow { CgWindow { layer, alpha, pid, bounds, owner: "App".into() } }
+    fn win(layer: i32, alpha: f64, pid: i32, bounds: Rect) -> CgWindow { CgWindow { layer, alpha, pid, bounds, owner: "App".into(), kind: Owner::Normal } }
+    fn kind(kind: Owner, bounds: Rect) -> CgWindow { CgWindow { kind, ..win(20, 1.0, 300, bounds) } }
+    fn dock(bounds: Rect) -> CgWindow { kind(Owner::Dock, bounds) }
+    const SCREENS: [Rect; 1] = [Rect { x: 0, y: 0, w: 2560, h: 1080 }];
+    fn covered(target: Rect, ws: &[CgWindow], our: i32) -> bool { super::covered(target, ws, our, &SCREENS) }
     fn normal(bounds: Rect) -> CgWindow { win(0, 1.0, 200, bounds) }
     const MAIN_VISIBLE: Rect = Rect { x: 0, y: 30, w: 2560, h: 1050 };
 
@@ -106,6 +143,40 @@ mod tests {
     }
     #[test] fn describes_only_overlapping_covers() {
         let ws = [normal(r(0, 30, 1280, 1050)), normal(r(5000, 0, 10, 10)), win(24, 1.0, 1, r(0, 0, 2560, 30))];
-        assert_eq!(describe_covers(MAIN_VISIBLE, &ws, OURS), "App at 0,30 1280x1050 (area 0,30 2560x1050)");
+        assert_eq!(describe_covers(&[MAIN_VISIBLE], &ws, OURS, &SCREENS), "App at 0,30 1280x1050 (area 0,30 2560x1050)");
+    }
+    #[test] fn the_visible_dock_bar_is_no_cover_but_a_screen_sized_dock_window_is() {
+        let screens = [r(0, 0, 2560, 1080)];
+        assert!(!can_cover(&dock(r(0, 1010, 2560, 70)), 1, &screens));
+        assert!(can_cover(&dock(r(0, 0, 2560, 1080)), 1, &screens), "Mission Control");
+        assert!(can_cover(&win(0, 1.0, 200, r(0, 30, 2560, 1050)), 1, &screens));
+        // Only a full screen counts, not a window as wide as the screen but short of it.
+        assert!(!can_cover(&dock(r(0, 0, 2560, 1050)), 1, &screens));
+        let two = [r(0, 0, 2560, 1080), r(-1920, 0, 1920, 1080)];
+        assert!(can_cover(&dock(r(-1920, 0, 1920, 1080)), 1, &two), "any one screen");
+    }
+    #[test] fn the_dock_bar_does_not_help_cover_the_work_area() {
+        let bar = dock(r(0, 980, 2560, 100));
+        assert!(!covered(r(0, 30, 2560, 1050), &[normal(r(0, 30, 2560, 950)), bar], OURS));
+    }
+    #[test] fn a_screen_sized_overlay_window_is_never_a_cover() {
+        let overlay = kind(Owner::Overlay, r(0, 0, 2560, 1080));
+        assert!(!can_cover(&overlay, 1, &SCREENS));
+        assert!(!covered(MAIN_VISIBLE, &[overlay], OURS));
+    }
+    #[test] fn owners_are_told_apart_by_bundle_id() {
+        assert_eq!(owner_of_bundle("com.apple.dock"), Owner::Dock);
+        assert_eq!(owner_of_bundle("com.apple.notificationcenterui"), Owner::Overlay);
+        assert_eq!(owner_of_bundle("com.apple.Safari"), Owner::Normal);
+        assert_eq!(owner_of_bundle(""), Owner::Normal);
+    }
+    #[test] fn a_layer_over_two_screens_is_covered_only_when_both_parts_are() {
+        let screens = [r(0, 0, 2560, 1080)];
+        let t = [r(-200, 100, 200, 300), r(0, 100, 100, 300)];
+        let a = win(0, 1.0, 200, r(0, 30, 2560, 1050));
+        let b = win(0, 1.0, 201, r(-1920, 30, 1920, 1050));
+        assert!(!covered_all(&t, &[a.clone()], 1, &screens));
+        assert!(covered_all(&t, &[a, b], 1, &screens));
+        assert!(!covered_all(&[], &[], 1, &screens), "nothing to see is not covered");
     }
 }

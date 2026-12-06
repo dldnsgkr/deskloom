@@ -5,7 +5,7 @@
 //! also counts as hidden when the windows that can cover it contain its whole area. Characters are
 //! always on top of other windows and keep the occlusionState-only behaviour.
 
-use super::cover::{self, CgWindow};
+use super::cover::{self, CgWindow, Owner};
 use super::{occlusion_change, Visibility, EVENT};
 use crate::geometry::{self, Rect};
 use crate::{diag, main_thread};
@@ -13,7 +13,7 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSScreen, NSWindow, NSWindowDidChangeOcclusionStateNotification, NSWindowOcclusionState};
+use objc2_app_kit::{NSRunningApplication, NSScreen, NSWindow, NSWindowDidChangeOcclusionStateNotification, NSWindowOcclusionState};
 use objc2_core_foundation::{CFArray, CFString};
 use objc2_core_graphics::{
     kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerName, kCGWindowOwnerPID,
@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 
@@ -66,6 +67,20 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Number of tracked windows (kept in step with `OBSERVERS`), readable from the tick task.
 static TRACKED: AtomicUsize = AtomicUsize::new(0);
 static TICKING: AtomicBool = AtomicBool::new(false);
+/// The last decided `visible` per label, for `visibility_state` (callable from any thread).
+static DECIDED: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+
+fn set_decided(label: &str, visible: Option<bool>) {
+    let mut g = DECIDED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    match visible { Some(v) => { map.insert(label.to_string(), v); } None => { map.remove(label); } }
+}
+
+/// The last decided state of `label`, if any.
+pub fn decided(label: &str) -> Option<&'static str> {
+    let g = DECIDED.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()?.get(label).map(|&v| if v { "visible" } else { "occluded" })
+}
 
 fn is_visible(win: &NSWindow) -> bool {
     win.occlusionState().contains(NSWindowOcclusionState::Visible)
@@ -75,18 +90,41 @@ fn cocoa_rect_to_cg(r: objc2_foundation::NSRect, primary_h: f64) -> Rect {
     cover::cocoa_to_cg(r.origin.x, r.origin.y, r.size.width, r.size.height, primary_h)
 }
 
-/// The area that must be covered for the layer to count as hidden, in CG coordinates: the layer's frame
-/// cut to its screen's `visibleFrame`, so the menu bar and Dock count as covering for every layer (a
-/// background's frame is its screen, so it needs exactly the `visibleFrame`; the one-window widget
-/// layer spans the whole monitor, menu bar strip included, which no window can ever cover).
-/// An empty area (a layer entirely inside the menu bar or off every screen) is never "covered"
-/// (`cover::covered`), so such a layer keeps following occlusionState alone.
-fn target_area(ns: &NSWindow, mtm: MainThreadMarker) -> Option<Rect> {
-    let primary_h = NSScreen::screens(mtm).firstObject()?.frame().size.height;
+/// Every screen as CG rects: (full frame, visible frame without menu bar and Dock).
+fn screens_cg(mtm: MainThreadMarker) -> (Vec<Rect>, Vec<Rect>) {
+    let list = NSScreen::screens(mtm);
+    let Some(primary_h) = list.firstObject().map(|s| s.frame().size.height) else { return (Vec::new(), Vec::new()) };
+    list.iter().map(|s| (cocoa_rect_to_cg(s.frame(), primary_h), cocoa_rect_to_cg(s.visibleFrame(), primary_h))).unzip()
+}
+
+/// The areas that must all be covered for the layer to count as hidden, in CG coordinates: the layer's
+/// frame cut to each screen's `visibleFrame` it touches, so the menu bar and Dock count as covering for
+/// every layer (a background's frame is its screen, so it needs exactly the `visibleFrame`; the
+/// one-window widget layer spans the whole monitor, menu bar strip included, which no window can ever
+/// cover). No areas (a layer entirely inside the menu bar or off every screen) is never "covered"
+/// (`cover::covered_all`), so such a layer keeps following occlusionState alone.
+fn target_areas(ns: &NSWindow, mtm: MainThreadMarker, visibles: &[Rect]) -> Vec<Rect> {
+    let Some(primary_h) = NSScreen::screens(mtm).firstObject().map(|s| s.frame().size.height) else { return Vec::new() };
     let frame = cocoa_rect_to_cg(ns.frame(), primary_h);
-    Some(match ns.screen() {
-        Some(s) => geometry::intersection(frame, cocoa_rect_to_cg(s.visibleFrame(), primary_h)),
-        None => frame,
+    visibles.iter().map(|v| geometry::intersection(frame, *v)).filter(|r| r.w > 0 && r.h > 0).collect()
+}
+
+thread_local! {
+    // Main thread only. A process's kind by pid, looked up once.
+    static OWNER_KINDS: RefCell<HashMap<i32, Owner>> = RefCell::new(HashMap::new());
+}
+
+/// The owner kind of a process, from its bundle identifier.
+fn owner_kind(pid: i32) -> Owner {
+    OWNER_KINDS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(&k) = c.get(&pid) { return k; }
+        let kind = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .and_then(|a| a.bundleIdentifier())
+            .map_or(Owner::Normal, |id| cover::owner_of_bundle(&id.to_string()));
+        if c.len() > 1024 { c.clear(); }
+        c.insert(pid, kind);
+        kind
     })
 }
 
@@ -111,9 +149,11 @@ fn fetch_windows(our_pid: i32) -> Vec<CgWindow> {
         let (Some(layer), Some(alpha), Some(pid)) = (num(&d, k_layer), num(&d, k_alpha), num(&d, k_pid)) else { continue };
         let mut w = CgWindow {
             layer: layer.intValue(), alpha: alpha.doubleValue(), pid: pid.intValue(),
-            bounds: Rect { x: 0, y: 0, w: 1, h: 1 }, owner: String::new(),
+            bounds: Rect { x: 0, y: 0, w: 1, h: 1 }, owner: String::new(), kind: Owner::Normal,
         };
-        if !cover::can_cover(&w, our_pid) { continue; }
+        if !cover::may_cover(w.layer, w.alpha, w.pid, our_pid) { continue; }
+        w.kind = owner_kind(w.pid);
+        if w.kind == Owner::Overlay { continue; }
         let Some(b) = d.objectForKey(k_bounds).and_then(|b| b.downcast::<NSDictionary>().ok()) else { continue };
         // SAFETY: kCGWindowBounds is a dictionary keyed by strings; only the type parameter changes.
         let b: &NSDictionary<NSString, AnyObject> = unsafe { &*(&*b as *const NSDictionary as *const NSDictionary<NSString, AnyObject>) };
@@ -137,6 +177,7 @@ fn evaluate(app: &AppHandle, only: Option<(&str, u64)>, tick: bool) {
     let our_pid = std::process::id() as i32;
     // One CG call per check, and none when no layer needs it.
     let mut windows: Option<Vec<CgWindow>> = None;
+    let (frames, visibles) = screens_cg(mtm);
     for (label, id, win) in items {
         let Ok(ptr) = win.ns_window() else { continue };
         // SAFETY: tauri hands out the live NSWindow pointer; the window is tracked, so still open, and we are on the main thread.
@@ -145,11 +186,14 @@ fn evaluate(app: &AppHandle, only: Option<(&str, u64)>, tick: bool) {
         let occ = is_visible(ns);
         let mut why = None;
         let mut visible = occ;
-        if let (true, Some(target)) = (occ && role != Role::Character, target_area(ns, mtm)) {
-            let ws = windows.get_or_insert_with(|| fetch_windows(our_pid));
-            if cover::covered(target, ws, our_pid) {
-                visible = false;
-                why = Some(cover::describe_covers(target, ws, our_pid));
+        if occ && role != Role::Character {
+            let targets = target_areas(ns, mtm, &visibles);
+            if !targets.is_empty() {
+                let ws = windows.get_or_insert_with(|| fetch_windows(our_pid));
+                if cover::covered_all(&targets, ws, our_pid, &frames) {
+                    visible = false;
+                    why = Some(cover::describe_covers(&targets, ws, our_pid, &frames));
+                }
             }
         }
         let (ev, resend) = OBSERVERS.with(|o| match o.borrow_mut().get_mut(&label) {
@@ -164,6 +208,8 @@ fn evaluate(app: &AppHandle, only: Option<(&str, u64)>, tick: bool) {
             _ => (None, None),
         });
         if let Some(ev) = ev {
+            // Before the emit, so a page that asks right after the event never reads an older value.
+            set_decided(&label, Some(ev.visible));
             let covers = why.map(|w| format!("; covered by: {w}")).unwrap_or_default();
             diag::log(format!("visibility {} visible={} reason={}{covers}", ev.label, ev.visible, ev.reason));
             let _ = app.emit(EVENT, ev);
@@ -176,15 +222,15 @@ fn evaluate(app: &AppHandle, only: Option<(&str, u64)>, tick: bool) {
 
 /// Runs `evaluate` for every layer each `TICK` while any is tracked.
 fn ensure_ticking(app: &AppHandle) {
-    if TICKING.swap(true, Ordering::AcqRel) { return; }
+    if TICKING.swap(true, Ordering::SeqCst) { return; }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(TICK).await;
-            if TRACKED.load(Ordering::Acquire) == 0 {
-                TICKING.store(false, Ordering::Release);
+            if TRACKED.load(Ordering::SeqCst) == 0 {
+                TICKING.store(false, Ordering::SeqCst);
                 // A window tracked between the check and the store saw TICKING still set and started nothing.
-                if TRACKED.load(Ordering::Acquire) == 0 || TICKING.swap(true, Ordering::AcqRel) { break; }
+                if TRACKED.load(Ordering::SeqCst) == 0 || TICKING.swap(true, Ordering::SeqCst) { break; }
                 continue;
             }
             let a = app.clone();
@@ -220,8 +266,9 @@ pub fn track(window: &WebviewWindow) -> Result<(), String> {
         };
         let old = OBSERVERS.with(|o| {
             let mut o = o.borrow_mut();
+            set_decided(&label, None);
             let old = o.insert(label, Entry { id, token, last: None, win: w.clone(), announce_until: Instant::now() + ANNOUNCE, pending_hidden: false });
-            TRACKED.store(o.len(), Ordering::Release);
+            TRACKED.store(o.len(), Ordering::SeqCst);
             old
         });
         if let Some(old) = old { remove_observer(&old.token); }
@@ -250,7 +297,8 @@ fn untrack(app: &AppHandle, label: String, id: u64) {
         let entry = OBSERVERS.with(|o| {
             let mut o = o.borrow_mut();
             let removed = if o.get(&label).is_some_and(|e| e.id == id) { o.remove(&label) } else { None };
-            TRACKED.store(o.len(), Ordering::Release);
+            if removed.is_some() { set_decided(&label, None); }
+            TRACKED.store(o.len(), Ordering::SeqCst);
             removed
         });
         if let Some(e) = entry { remove_observer(&e.token); }

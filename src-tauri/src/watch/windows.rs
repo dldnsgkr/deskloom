@@ -88,6 +88,11 @@ pub fn track(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+/// The last decided reason of `label`, if any.
+pub fn decided(label: &str) -> Option<&'static str> {
+    lock().entries.iter().find(|e| e.label == label).and_then(|e| e.last)
+}
+
 /// Sends the current state of `label` on every tick for a while again (after a re-attach).
 pub fn reannounce(label: &str) {
     let until = Instant::now() + ANNOUNCE;

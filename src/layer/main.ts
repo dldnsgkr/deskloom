@@ -1,5 +1,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
+import { createVisibilityGate } from './visibility';
 import { createFrameLoop } from '../core/frame-loop';
 import { parseLayerHash } from '../lab/hash';
 import '../lab/scenes/index';
@@ -122,9 +124,16 @@ if (parsed) {
       applyCap();
       tryStart();
     });
-    void listen<{ label: string; visible: boolean }>('visibility', ({ payload }) => {
-      if (payload.label !== win.label) return;
-      visible = payload.visible;
+    // The listener goes first, then the page asks for the state it may have missed.
+    const registered = listen<{ label: string; visible: boolean; reason: string }>('visibility', ({ payload }) => {
+      if (payload.label === win.label) gate.apply(payload);
+    });
+    const gate = createVisibilityGate(async () => {
+      await registered;
+      return invoke<{ visible: boolean; reason: string }>('visibility_state', { label: win.label });
+    });
+    gate.onChange((v) => {
+      visible = v;
       syncRunning();
       if (!visible) loop.stop(); else tryStart();
     });

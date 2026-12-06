@@ -18,7 +18,7 @@ pub fn run() {
     let mut preset = lab::parse_lab_args(&args);
     let lab_window = lab::wants_lab_window(&args);
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![lab::lab_open, lab::lab_close, lab::lab_open_special, lab::lab_set_hit_rects, diag::diag_report])
+        .invoke_handler(tauri::generate_handler![lab::lab_open, lab::lab_close, lab::lab_open_special, lab::lab_set_hit_rects, diag::diag_report, watch::visibility_state])
         .setup(move |app| {
             if lab_window { lab::open_lab_window(app.handle())?; } else { diag::log("--no-lab: no lab window"); }
             Ok(())
