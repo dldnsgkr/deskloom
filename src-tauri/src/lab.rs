@@ -1,5 +1,5 @@
 use crate::layers::{self, AttachOptions, LayerKind, WinWidgetHost};
-use crate::{clickthrough, diag, input, watch};
+use crate::{clickthrough, diag, input, screens, watch};
 use serde::Deserialize;
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 #[cfg(not(target_os = "macos"))]
@@ -209,8 +209,14 @@ fn open_layer(app: &AppHandle, label: &str, scene: &str, fps: u8, rect: Rect, ki
     win.show().map_err(|e| e.to_string())
 }
 
-fn monitor_rect(m: &tauri::Monitor) -> Rect {
-    Rect { x: m.position().x, y: m.position().y, w: m.size().width, h: m.size().height, scale: m.scale_factor() }
+fn screen_rect(s: &screens::Screen) -> Rect {
+    Rect { x: s.frame.x, y: s.frame.y, w: s.frame.w.max(0) as u32, h: s.frame.h.max(0) as u32, scale: s.scale }
+}
+
+/// The screens, primary first.
+fn screen_list(app: &AppHandle) -> Result<Vec<screens::Screen>, String> {
+    let list = screens::list(app);
+    if list.is_empty() { Err("no screen".to_string()) } else { Ok(list) }
 }
 
 /// Destroys every window whose label starts with `prefix` and waits until Tauri has
@@ -231,24 +237,19 @@ async fn close_prefix(app: &AppHandle, prefix: &str) -> Result<(), String> {
 
 async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String> {
     let opts = AttachOptions { win_widget_host: spec.win_widget_host };
-    let primary = app.primary_monitor().map_err(|e| e.to_string())?
-        .or(app.available_monitors().map_err(|e| e.to_string())?.into_iter().next())
-        .ok_or("no monitor")?;
-    diag::log(format!("primary {:?} {:?} scale {}", primary.position(), primary.size(), primary.scale_factor()));
+    let all = screen_list(app)?;
+    let primary = all[0];
+    diag::log(format!("primary {:?} scale {}", primary.frame, primary.scale));
     let mut made = Vec::new();
     match spec.kind {
         LayerKind::Background => {
             close_prefix(app, "bg-").await?;
-            let mut monitors = if spec.one_bg { Vec::new() } else { app.available_monitors().map_err(|e| e.to_string())? };
-            if monitors.is_empty() {
-                // One-background runs, or the OS display list is unavailable: the primary monitor only.
-                if !spec.one_bg { diag::log("available_monitors() returned none; using the primary monitor only"); }
-                monitors.push(primary.clone());
-            }
+            // One-background runs: the primary screen only.
+            let monitors = if spec.one_bg { &all[..1] } else { &all[..] };
             let scene = background_scene(spec.bg_scene.as_deref());
             for (i, m) in monitors.iter().enumerate() {
                 let label = format!("bg-{i}");
-                open_layer(app, &label, scene, spec.fps, monitor_rect(m), spec.kind, &opts)?;
+                open_layer(app, &label, scene, spec.fps, screen_rect(m), spec.kind, &opts)?;
                 made.push(label);
             }
             if let Err(e) = input::start(app) { diag::log(format!("desktop pointer start failed: {e}")); }
@@ -257,12 +258,12 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
             close_prefix(app, "w-").await?;
             match spec.widgets {
                 WidgetLayout::OneWindow => {
-                    open_layer(app, "w-all", "widget-board", spec.fps, monitor_rect(&primary), spec.kind, &opts)?;
+                    open_layer(app, "w-all", "widget-board", spec.fps, screen_rect(&primary), spec.kind, &opts)?;
                     made.push("w-all".to_string());
                 }
                 WidgetLayout::PerWindow => {
-                    let s = primary.scale_factor();
-                    let r = monitor_rect(&primary);
+                    let s = primary.scale;
+                    let r = screen_rect(&primary);
                     let (w, h) = ((WIDGET_W * s).round() as u32, (WIDGET_H * s).round() as u32);
                     let slots = widget_slots(r.w as f64 / s, r.h as f64 / s, 4);
                     for (i, name) in ["hourglass", "weather", "calendar", "note"].iter().enumerate() {
@@ -278,8 +279,8 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
         LayerKind::Character => {
             close_prefix(app, "ch").await?;
             // work_area() excludes the menu bar / Dock / taskbar.
-            let wa = primary.work_area();
-            let rect = strip_rect(wa.position.x, wa.position.y, wa.size.width, wa.size.height, primary.scale_factor());
+            let wa = primary.work;
+            let rect = strip_rect(wa.x, wa.y, wa.w.max(0) as u32, wa.h.max(0) as u32, primary.scale);
             open_layer(app, "ch", "walker-strip", spec.fps, rect, spec.kind, &opts)?;
             made.push("ch".to_string());
         }
@@ -319,19 +320,16 @@ fn open_mockup(app: &AppHandle, panel: &str) -> Result<(), String> {
 /// The window is 608x320 logical: two 238x226 cards with room for their shadows (see glass-test.ts).
 async fn open_glass(app: &AppHandle, host: WinWidgetHost) -> Result<(), String> {
     let opts = AttachOptions { win_widget_host: host };
-    let primary = app.primary_monitor().map_err(|e| e.to_string())?
-        .or(app.available_monitors().map_err(|e| e.to_string())?.into_iter().next())
-        .ok_or("no monitor")?;
+    let monitors = screen_list(app)?;
+    let primary = monitors[0];
     close_prefix(app, "bg-").await?;
-    let mut monitors = app.available_monitors().map_err(|e| e.to_string())?;
-    if monitors.is_empty() { monitors.push(primary.clone()); }
     for (i, m) in monitors.iter().enumerate() {
-        open_layer(app, &format!("bg-{i}"), "still", 0, monitor_rect(m), LayerKind::Background, &opts)?;
+        open_layer(app, &format!("bg-{i}"), "still", 0, screen_rect(m), LayerKind::Background, &opts)?;
     }
     if !app.webview_windows().keys().any(|l| l.starts_with("bg-")) { input::stop(); }
     close_prefix(app, "w-").await?;
-    let s = primary.scale_factor();
-    let r = monitor_rect(&primary);
+    let s = primary.scale;
+    let r = screen_rect(&primary);
     let (w, h) = ((608.0 * s).round() as u32, (320.0 * s).round() as u32);
     let rect = Rect { x: r.x + ((r.w as i32 - w as i32) / 2), y: r.y + ((r.h as i32 - h as i32) / 2), w, h, scale: s };
     open_layer(app, "w-glass", "glass-test", 60, rect, LayerKind::Widget, &opts)

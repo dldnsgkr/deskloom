@@ -9,7 +9,7 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventType, NSScreen, NSWindow};
+use objc2_app_kit::{NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventType, NSWindow};
 use objc2_core_foundation::{CFArray, CFString};
 use objc2_core_graphics::{kCGWindowLayer, CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSString};
@@ -25,7 +25,7 @@ use tauri::{AppHandle, Emitter};
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ScreenMap { min_x: f64, min_y: f64, max_x: f64, max_y: f64, origin_x: f64, origin_y: f64, scale: f64 }
 
-/// Read on the main thread (at start and on screen changes); `to_physical` only reads this, from any thread.
+/// Filled from the screen list in `screens` on the main thread (at start and on screen changes); `to_physical` only reads this, from any thread.
 static SCREENS: RwLock<Vec<ScreenMap>> = RwLock::new(Vec::new());
 /// Kept so `stop()` (which takes no handle) can reach the main thread.
 static APP: Mutex<Option<AppHandle>> = Mutex::new(None);
@@ -82,10 +82,8 @@ pub(crate) fn primary_height() -> Option<f64> {
 }
 
 fn refresh_screens(mtm: MainThreadMarker) {
-    let raw: Vec<_> = NSScreen::screens(mtm).iter().map(|s| {
-        let f = s.frame();
-        (f.origin.x, f.origin.y, f.size.width, f.size.height, s.backingScaleFactor())
-    }).collect();
+    let raw: Vec<_> = crate::screens::ns_screens(mtm).iter()
+        .map(|s| (s.frame.0, s.frame.1, s.frame.2, s.frame.3, s.scale)).collect();
     let mapped = map_screens(&raw);
     diag::log(format!("screens: {}", mapped.iter().map(|s| format!(
         "[pt x={} y={} w={} h={} scale={} -> px x={} y={}]",

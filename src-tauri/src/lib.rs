@@ -6,6 +6,7 @@ mod input;
 mod lab;
 mod layers;
 mod main_thread;
+mod screens;
 mod watch;
 
 use tauri::Manager;
