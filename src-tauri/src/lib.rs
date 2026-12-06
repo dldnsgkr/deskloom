@@ -67,10 +67,15 @@ pub fn run() {
     app.run(move |app, event| match event {
         // The screen list can be empty during setup on macOS, so layers open once the loop is ready.
         tauri::RunEvent::Ready => { runstate::start(app.clone()); match mode {
-            Mode::Stage => {
-                if let Err(e) = tray::create(app) { diag::log(format!("tray: create failed: {e}")); }
-                tauri::async_runtime::spawn(stage::start(app.clone()));
-            }
+            // The tray is the stage's only way to quit (no Dock icon, no window), so without it the
+            // app exits instead of running with no way to stop it.
+            Mode::Stage => match tray::create(app) {
+                Ok(()) => { tauri::async_runtime::spawn(stage::start(app.clone())); }
+                Err(e) => {
+                    diag::log(format!("tray: create failed: {e}; exiting, since nothing would be left to quit the app with"));
+                    app.exit(1);
+                }
+            },
             Mode::Lab => if let Some(preset) = preset.take() {
                 tauri::async_runtime::spawn(lab::open_preset(app.clone(), preset));
             },
