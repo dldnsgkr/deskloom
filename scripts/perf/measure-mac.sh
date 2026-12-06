@@ -1,5 +1,10 @@
 #!/bin/bash
-# usage: measure-mac.sh <App.app> <paused|ac|battery> [seconds=60]
+# usage: measure-mac.sh <App.app> <paused|ac|battery> [seconds=60] [--stage [--all-screens]]
+# Options may come anywhere after the app path. Without --stage, the lab preset described below is used.
+# With --stage, the app is opened as shipped (no lab arguments, so stage mode, which opens the saved
+# layers): only --one-bg --fps=<0|60|30> are passed. --all-screens (only with --stage) also drops
+# --one-bg, so every screen gets a background. The last line then starts with mode=stage or
+# mode=stage-all. A measuring run never touches the login item or the saved settings.
 # Opens the app with the baseline preset (one background on the primary screen, 4 widgets in one
 # window, one character) and without the lab window (--no-lab), samples CPU and
 # memory of the app and its WebKit helper processes once a second, and prints one last line:
@@ -7,7 +12,19 @@
 # The layer windows show on screen while this runs; do not touch the mouse.
 # Quit the app first: the script refuses to start while the same app (same path) is running.
 set -u
-if [ $# -lt 2 ]; then echo "usage: $0 <App.app> <paused|ac|battery> [seconds=60]" >&2; exit 2; fi
+usage="usage: $0 <App.app> <paused|ac|battery> [seconds=60] [--stage [--all-screens]]"
+stage=0; all_screens=0; pos=()
+for a in "$@"; do
+  case "$a" in
+    --stage) stage=1 ;;
+    --all-screens) all_screens=1 ;;
+    --*) echo "unknown option: $a" >&2; echo "$usage" >&2; exit 2 ;;
+    *) pos+=("$a") ;;
+  esac
+done
+if [ ${#pos[@]} -lt 2 ] || [ ${#pos[@]} -gt 3 ]; then echo "$usage" >&2; exit 2; fi
+if [ "$all_screens" = 1 ] && [ "$stage" = 0 ]; then echo "--all-screens only works with --stage" >&2; echo "$usage" >&2; exit 2; fi
+set -- "${pos[@]}"
 here="$(cd "$(dirname "$0")" && pwd)"
 app="$(cd "$1" 2>/dev/null && pwd -P)" || { echo "no such app: $1" >&2; exit 2; }
 state="$2"; secs="${3:-60}"
@@ -52,13 +69,19 @@ if [ "$state" = battery ] && pmset -g batt | grep -q 'AC Power'; then
   echo "warning: state=battery but the Mac is on AC power; the numbers are for reference only" >&2
 fi
 
+mode_prefix=""
+if [ "$stage" = 1 ]; then mode_prefix="mode=stage "; [ "$all_screens" = 1 ] && mode_prefix="mode=stage-all "; fi
 rp=""; helpers=""
 before="$(pgrep -f com.apple.WebKit | sort)"
-open -n "$app" --args --lab-preset=baseline --no-lab --one-bg --widgets=one-window --fps="$fps"
+if [ "$stage" = 1 ]; then
+  if [ "$all_screens" = 1 ]; then open -n "$app" --args --fps="$fps"; else open -n "$app" --args --one-bg --fps="$fps"; fi
+else
+  open -n "$app" --args --lab-preset=baseline --no-lab --one-bg --widgets=one-window --fps="$fps"
+fi
 sleep 15
 
 main_pids="$(find_app_pids)"
-if [ -z "$main_pids" ]; then echo "the app did not start: $app" >&2; echo "state=$state avg_cpu=NA max_mem_mb=NA verdict=FAIL"; exit 1; fi
+if [ -z "$main_pids" ]; then echo "the app did not start: $app" >&2; echo "${mode_prefix}state=$state avg_cpu=NA max_mem_mb=NA verdict=FAIL"; exit 1; fi
 
 # Helpers of ours: WebKit processes whose responsible process (what Activity Monitor groups by) is the app.
 # Fallback if that lookup is unavailable: WebKit processes that appeared after the app was opened (unverified).
@@ -100,9 +123,9 @@ if [ "${empty:-0}" != 0 ]; then
 fi
 if [ "$top_ok" != 0 ] || [ "$cpu" = NA ] || [ -z "$cpu" ]; then
   echo "no usable samples (top failed or none of the processes showed up); the run is invalid" >&2
-  echo "state=$state avg_cpu=NA max_mem_mb=NA verdict=FAIL"
+  echo "${mode_prefix}state=$state avg_cpu=NA max_mem_mb=NA verdict=FAIL"
   exit 1
 fi
 verdict="$(awk -v state="$state" -v cpu="$cpu" -v mem="$mem" -f "$here/verdict.awk")"
-echo "state=$state avg_cpu=$cpu max_mem_mb=$mem verdict=$verdict"
+echo "${mode_prefix}state=$state avg_cpu=$cpu max_mem_mb=$mem verdict=$verdict"
 [ "$verdict" = PASS ]

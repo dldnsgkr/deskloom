@@ -1,4 +1,10 @@
 # usage: powershell -ExecutionPolicy Bypass -File measure-windows.ps1 -Exe <App.exe> -State <paused|ac> -WidgetHost <bottom|desktop-child> [-Seconds 60]
+#    or: powershell -ExecutionPolicy Bypass -File measure-windows.ps1 -Exe <App.exe> -State <paused|ac> -Stage [-AllScreens] [-Seconds 60]
+# With -Stage, the app is opened as shipped (no lab arguments, so stage mode, which opens the saved
+# layers): only --one-bg --fps=<0|60> are passed. -AllScreens (only with -Stage) also drops --one-bg,
+# so every screen gets a background. -Widgets/-WidgetHost are not used then (giving -WidgetHost is an
+# error). The last line then starts with mode=stage or mode=stage-all. A measuring run never touches
+# the login item or the saved settings. Without -Stage, the lab preset described below is used.
 # Opens the app with the baseline preset (one background on the primary screen, 4 widgets in one
 # window, one character) and without the lab window (--no-lab), samples CPU and
 # memory of the app and the processes it started once a second, and prints one last line:
@@ -10,10 +16,17 @@
 param(
   [Parameter(Mandatory)][string]$Exe,
   [Parameter(Mandatory)][ValidateSet('paused','ac')][string]$State,
-  [Parameter(Mandatory)][ValidateSet('bottom','desktop-child')][string]$WidgetHost,
-  [int]$Seconds = 60
+  [ValidateSet('bottom','desktop-child')][string]$WidgetHost,
+  [int]$Seconds = 60,
+  [switch]$Stage,
+  [switch]$AllScreens
 )
 $ErrorActionPreference = 'Stop'
+if ($Stage -and $WidgetHost) { [Console]::Error.WriteLine("-WidgetHost cannot be used with -Stage"); exit 2 }
+if (-not $Stage -and -not $WidgetHost) { [Console]::Error.WriteLine("-WidgetHost is required without -Stage"); exit 2 }
+if ($AllScreens -and -not $Stage) { [Console]::Error.WriteLine("-AllScreens only works with -Stage"); exit 2 }
+$modePrefix = ''
+if ($Stage) { $modePrefix = if ($AllScreens) { 'mode=stage-all ' } else { 'mode=stage ' } }
 $fps = if ($State -eq 'paused') { 0 } else { 60 }
 $exePath = (Resolve-Path $Exe).Path
 
@@ -24,7 +37,13 @@ if ($running.Count -gt 0) {
 }
 try { Unblock-File -Path $exePath } catch { [Console]::Error.WriteLine("warning: Unblock-File failed ($_); if SmartScreen asks, allow the app and run again") }
 
-$proc = Start-Process -FilePath $exePath -ArgumentList "--lab-preset=baseline", "--no-lab", "--one-bg", "--widgets=one-window", "--fps=$fps", "--win-widget-host=$WidgetHost" -PassThru
+if ($Stage) {
+  $appArgs = @("--fps=$fps")
+  if (-not $AllScreens) { $appArgs = @("--one-bg") + $appArgs }
+} else {
+  $appArgs = @("--lab-preset=baseline", "--no-lab", "--one-bg", "--widgets=one-window", "--fps=$fps", "--win-widget-host=$WidgetHost")
+}
+$proc = Start-Process -FilePath $exePath -ArgumentList $appArgs -PassThru
 $rootStart = $null
 try { $rootStart = $proc.StartTime } catch { }
 
@@ -85,7 +104,7 @@ try {
 
 if ($cpuSamples.Count -eq 0) {
   [Console]::Error.WriteLine("no usable samples (no process rows came back); the run is invalid")
-  Write-Output ("state={0} avg_cpu=NA max_mem_mb=NA verdict=FAIL" -f $State)
+  Write-Output ("{0}state={1} avg_cpu=NA max_mem_mb=NA verdict=FAIL" -f $modePrefix, $State)
   exit 1
 }
 Write-Host "samples used: $($cpuSamples.Count) of $Seconds"
@@ -96,5 +115,5 @@ $cpuOk = switch ($State) { 'paused' { $avg -lt 1 } 'ac' { $avg -le 8 } default {
 $ok = $cpuOk -and ($maxMem -le 200)
 $verdict = if ($ok) { 'PASS' } else { 'FAIL' }
 $ci = [System.Globalization.CultureInfo]::InvariantCulture
-Write-Output ("state={0} avg_cpu={1} max_mem_mb={2} verdict={3}" -f $State, $avg.ToString('F2', $ci), $maxMem.ToString('F1', $ci), $verdict)
+Write-Output ("{0}state={1} avg_cpu={2} max_mem_mb={3} verdict={4}" -f $modePrefix, $State, $avg.ToString('F2', $ci), $maxMem.ToString('F1', $ci), $verdict)
 if (-not $ok) { exit 1 }

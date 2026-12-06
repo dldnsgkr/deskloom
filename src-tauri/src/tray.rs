@@ -1,6 +1,6 @@
 //! The resident app's only UI for now: the menu bar / tray icon and its menu.
 
-use crate::{diag, runstate, store};
+use crate::{diag, runstate, stage, store};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -64,6 +64,11 @@ fn apply_autostart(app: &AppHandle, on: bool) -> Result<(), String> {
 
 /// Flips the login start and records it in `settings.json`. A file from a newer version is not replaced.
 fn toggle_autostart(app: &AppHandle) {
+    if stage::args().measuring() {
+        diag::log("tray: measuring run; the login start choice is not changed");
+        refresh_menu(app);
+        return;
+    }
     let Some(dir) = data_dir(app) else { return };
     let mut settings: store::Settings = store::load(&dir, store::SETTINGS_FILE);
     let status = store::status(&dir, store::SETTINGS_FILE);
@@ -84,6 +89,10 @@ fn toggle_autostart(app: &AppHandle) {
 /// Makes the OS login entry match the saved choice; a first run (no settings file) turns it on.
 /// Nothing is written: the missing file already reads as the default, which is on.
 fn sync_autostart(app: &AppHandle) {
+    if stage::args().measuring() {
+        diag::log("tray: measuring run; the login start is left as it is");
+        return;
+    }
     let want = saved_autostart(app);
     if let Err(e) = apply_autostart(app, want) { diag::log(format!("tray: autostart sync failed: {e}")); }
 }

@@ -41,6 +41,11 @@ pub fn mode_from_args(args: &[String]) -> Mode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageArgs { pub one_bg: bool, pub forced_fps: Option<u8> }
 
+impl StageArgs {
+    /// True when this run is a measuring run (any valid measuring flag was given).
+    pub fn measuring(&self) -> bool { self.one_bg || self.forced_fps.is_some() }
+}
+
 pub fn stage_args(args: &[String]) -> StageArgs {
     let mut a = StageArgs::default();
     for arg in args {
@@ -310,7 +315,7 @@ fn changes(open: &[(String, Option<LayerSpec>)], plan: &[LayerSpec]) -> (Vec<Str
 }
 
 /// This process's measuring flags, read once.
-fn args() -> StageArgs {
+pub fn args() -> StageArgs {
     static ARGS: OnceLock<StageArgs> = OnceLock::new();
     *ARGS.get_or_init(|| stage_args(&std::env::args().collect::<Vec<_>>()))
 }
@@ -478,6 +483,12 @@ mod tests {
         assert_eq!(stage_args(&s(&["app", "--fps=45"])).forced_fps, None);
         assert_eq!(stage_args(&s(&["app", "--fps=0"])).forced_fps, Some(0));
         assert_eq!(stage_args(&s(&["app"])), StageArgs { one_bg: false, forced_fps: None });
+    }
+    #[test] fn measuring_run_is_detected() {
+        assert!(!StageArgs::default().measuring());
+        assert!(stage_args(&s(&["app", "--one-bg"])).measuring());
+        assert!(stage_args(&s(&["app", "--fps=30"])).measuring());
+        assert!(!stage_args(&s(&["app", "--fps=abc"])).measuring());
     }
     #[test] fn lab_mode() {
         assert_eq!(mode_from_args(&s(&["app", "--lab"])), Mode::Lab);
