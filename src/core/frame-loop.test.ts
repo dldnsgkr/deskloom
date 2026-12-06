@@ -144,11 +144,12 @@ describe.each(ENGINES)('createFrameLoop in %s', (_, immediate) => {
     const { r, times, loop } = setup(60, immediate); loop.start();
     const p = 1000 / 75;
     for (let i = 0; i < 12; i++) { r.busy(i * 40 * p); r.tick((i * 40 + 1) * p); }
-    const from = 12 * 40 * p; const n0 = times.length; const rafs0 = r.rafCalls;
+    // Twelve gaps of one refresh, none of them in a row: still measuring, so no frame waited on a timer.
+    expect(r.timersSet).toBe(0);
+    const from = 12 * 40 * p; const n0 = times.length;
     ticks(r, 75, 1000, from);
     expectEven(times.slice(n0 + 1), 75, 2);
-    // Counted, the stalls would make a wrong period that is measured again: more rAFs than frames.
-    expect(r.rafCalls - rafs0).toBeLessThanOrEqual(times.length - n0 + 2);
+    expect(r.timersSet).toBeGreaterThan(0);
   });
   it('does not catch up after a 500 ms stall', () => {
     const { r, times, loop } = setup(60, immediate); loop.start(); ticks(r, 75, 1000);
@@ -212,6 +213,41 @@ describe('createFrameLoop with timestamps rounded down to 1 ms (WebKit)', () => 
     }
     expectEven(times, 75, 2, 2);
     expect(times.length).toBeGreaterThanOrEqual(2240);
+  });
+  it('does not take a wrong period when stalls break up the first measurement', () => {
+    // While the period is being measured the page loads: five refreshes, then busy for about 300 ms.
+    const { r, times, loop } = setup(30, true, 1); loop.start();
+    const p = 1000 / 75; let i = 0;
+    for (let b = 0; b < 6; b++) { for (let j = 0; j < 5; j++) r.tick((i + j) * p); i += 5 + 22; r.busy(i * p); }
+    const from = (i + 1) * p; ticks(r, 75, 30000, from);
+    const settled = times.filter((t) => t >= from + 2000);
+    for (const t of settled) {
+      const off = t - Math.round(t / p) * p;
+      expect(Math.abs(off), `frame at ${t} is ${off} ms off the refresh`).toBeLessThanOrEqual(2);
+    }
+    expectEven(settled, 75, 3, 2);
+  });
+  it('counts a refresh dropped during the first measurement as two', () => {
+    const { r, times, loop } = setup(60, true, 1); loop.start();
+    const p = 1000 / 75;
+    for (let i = 0; i <= 4; i++) r.tick(i * p);
+    r.busy(6 * p); // the refresh at 5 is missed: a gap of two refreshes among the first eight
+    ticks(r, 75, 10000, 7 * p);
+    const settled = times.filter((t) => t >= 1000);
+    for (const t of settled) expect(Math.abs(t - Math.round(t / p) * p)).toBeLessThanOrEqual(2);
+    expectEven(settled, 75, 2, 2);
+  });
+  it('keeps the refresh phase when frames come late soon after the first measurement', () => {
+    // A late frame starts a check at once, whatever span of refreshes it falls on.
+    const p = 1000 / 75;
+    for (let at = 10; at < 60; at++) {
+      const { r, times, loop } = setup(30, true, 1); loop.start();
+      ticks(r, 75, at * p);
+      r.busy((at + 4) * p);
+      ticks(r, 75, 10000, (at + 5) * p);
+      const settled = times.filter((t) => t >= 1000);
+      for (const t of settled) expect(Math.abs(t - Math.round(t / p) * p), `late at ${at}: frame at ${t}`).toBeLessThanOrEqual(2);
+    }
   });
   it('re-measures only now and then while doing so', () => {
     const { r, times, loop } = setup(60, true, 1); loop.start(); ticks(r, 75, 10000);

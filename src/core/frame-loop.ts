@@ -28,7 +28,7 @@ const TIMER_LEAD_MS = 3;
 /** A rAF served this soon after a timer asked for it, while its frame is still ahead, was served at
  *  once rather than at a refresh. */
 const SERVED_AT_ONCE_MS = 1;
-/** Gaps between back-to-back rAFs taken before the refresh period is known. */
+/** Gaps in a row between back-to-back rAFs taken before the refresh period is known. */
 const MEASURE_SAMPLES = 8;
 /** A longer gap is a stall (a busy page, a hidden window), not a refresh. */
 const MAX_SAMPLE_MS = 50;
@@ -56,10 +56,11 @@ export function paceDivisor(refreshMs: number, maxFps: number): number {
  * cap does not divide. A late frame moves the grid instead of being caught up with a burst.
  *
  * The refresh period comes from back-to-back rAFs (one asked for from the callback of the one before;
- * in WebKit only those are served at a refresh). It starts as the median of the first gaps, then is
- * taken over the longest span of refreshes seen so far (refreshes counted by rounding), because WebKit
- * rounds timestamps to 1 ms and a single gap of a 13.33 ms refresh reads 13 or 14. Frames fall on a
- * grid laid from such a timestamp, so they stay on the refresh phase.
+ * in WebKit only those are served at a refresh). WebKit rounds timestamps to 1 ms, so a single gap of a
+ * 13.33 ms refresh reads 13 or 14: the period is the time over a span of refreshes, not one gap. It
+ * starts from eight gaps in a row, each counted in refreshes by rounding against their median, and is
+ * then taken over spans that at most double, so the refreshes in the span are never miscounted. Frames
+ * fall on a grid laid from a refresh timestamp, so they stay on the refresh phase.
  *
  * When the next frame is more than a refresh away the loop does not ask for a rAF at every refresh
  * only to skip it: each skipped rAF still makes the engine run a rendering update (in WebKit also a
@@ -90,7 +91,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
   let servedAtOnce = false; // the engine serves a rAF asked for while idle at once (WebKit)
   // Refresh period.
   let period = 0; // ms; 0 while unknown
-  let ref = -1; // a refresh-aligned rAF time the frame grid is laid from; -1 while unset
+  let ref = 0; // a refresh-aligned rAF time the frame grid is laid from
   let span = 0; // refreshes between ref and the timestamp `period` was last taken from
   let n = 1; // refreshes per frame
   let prevAligned = -1; // time of the previous rAF if it was served at a refresh, else -1
@@ -123,37 +124,45 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
   };
 
   const remeasure = (): void => {
-    period = 0; ref = -1; span = 0; sampleCount = 0; offInARow = 0;
+    period = 0; span = 0; sampleCount = 0; offInARow = 0;
   };
 
   /** A rAF asked for back to back was served at `now`, a refresh. */
   const observe = (now: number): void => {
     const gap = prevAligned >= 0 ? now - prevAligned : -1;
     prevAligned = now;
-    if (gap >= 0 && gap <= MAX_SAMPLE_MS) {
+    const valid = gap >= 0 && gap <= MAX_SAMPLE_MS;
+    if (period === 0 && !valid) { sampleCount = 0; return; } // a stall: the gaps in a row start again
+    if (valid) {
       if (period === 0) {
         samples[sampleCount++] = gap;
-        if (sampleCount === MEASURE_SAMPLES) {
-          // The median is a rough period; the span since ref, counted in refreshes, refines it.
-          const rough = medianOfSamples();
-          sampleCount = 0;
-          const k = Math.round((now - ref) / rough);
-          if (k >= 1 && Math.abs(now - ref - k * rough) <= PHASE_SHARE * rough) setPeriod((now - ref) / k, ref, k);
-          else setPeriod(rough, now, 1);
-          if (last !== null) due = onGrid(last) + n * period;
-          return;
-        }
+        if (sampleCount < MEASURE_SAMPLES) return;
+        // The gaps cover the time since the first of them. Each, rounded against the median, is a
+        // whole number of refreshes (a dropped frame two; a late one and the early one after it add up).
+        const rough = medianOfSamples();
+        let total = 0;
+        let refreshes = 0;
+        for (let i = 0; i < MEASURE_SAMPLES; i++) { total += samples[i]; refreshes += Math.round(samples[i] / rough); }
+        sampleCount = 0;
+        setPeriod(refreshes > 0 ? total / refreshes : rough, now, Math.max(refreshes, 1));
+        if (last !== null) due = onGrid(last) + n * period;
+        return;
       } else {
         offInARow = Math.abs(gap / period - 1) > OFF_SHARE ? offInARow + 1 : 0;
         if (offInARow >= OFF_IN_A_ROW) remeasure();
       }
     }
-    if (period === 0) { if (ref < 0) ref = now; return; }
+    if (period === 0) return;
     const k = Math.round((now - ref) / period);
-    if (Math.abs(now - ref - k * period) > PHASE_SHARE * period) {
-      ref = now; // out of phase: lay the grid from here
-    } else if (k > span) {
+    const inPhase = Math.abs(now - ref - k * period) <= PHASE_SHARE * period;
+    if (inPhase && k > span && k <= 2 * span + CHECK_RAFS) {
+      // A longer span refines the period. Only up to double the last one: with the period off by at
+      // most a ms over `span` refreshes, rounding still counts the refreshes right.
       setPeriod((now - ref) / k, ref, k);
+    } else if (!inPhase || k > 2 * span + CHECK_RAFS) {
+      // Out of phase, or too far to count the refreshes: lay the grid from here, check again in reach.
+      ref = now;
+      planCheck();
     }
   };
 
@@ -162,12 +171,8 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
     last = now;
     if (period > 0) {
       due = onGrid(now) + n * period;
-      if (checkLeft === 0 && now >= nextCheck) {
-        checkLeft = CHECK_RAFS;
-        // A check that refines the period plans the next one; one that does not (out of phase) still
-        // must not run again on the next frame.
-        nextCheck = now + Math.min(span * period, CHECK_EVERY_MS);
-      }
+      // The check refines the period or lays the grid anew; either plans the next one.
+      if (checkLeft === 0 && now >= nextCheck) checkLeft = CHECK_RAFS;
     }
     opts.onFrame(dt, now);
   };
@@ -237,7 +242,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoop {
       gen++;
       last = null;
       prevAligned = -1;
-      if (period === 0) { sampleCount = 0; ref = -1; }
+      if (period === 0) sampleCount = 0;
       else checkLeft = CHECK_RAFS; // the window may have moved to another display while stopped
       schedule(false);
     },
