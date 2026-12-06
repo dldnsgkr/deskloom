@@ -295,6 +295,37 @@ impl Serial {
 
 static SERIAL: Mutex<Serial> = Mutex::new(Serial { running: false, again: false });
 
+/// Re-syncs after a sync that failed (a layer did not open or attach, for example while the machine is
+/// busy at login): at most this many in a row, `RETRY_DELAY` apart.
+const RETRIES: u8 = 3;
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What follows a sync.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterSync { Nothing, RetryLater, GiveUp }
+
+/// The re-sync series: failed syncs in a row and whether a re-sync is waiting. A sync without errors
+/// ends the series; a sync for another reason (screen change, second launch) starts a new one. Only
+/// one re-sync waits at a time, so the series never runs longer than `RETRIES` re-syncs.
+#[derive(Debug, Default)]
+struct Retry { failed: u8, waiting: bool }
+
+impl Retry {
+    /// After a sync that ran its passes. `retry`: the sync was a re-sync from this series.
+    fn after_sync(&mut self, ok: bool, retry: bool) -> AfterSync {
+        if ok { self.failed = 0; return AfterSync::Nothing; }
+        self.failed = if retry { self.failed.saturating_add(1) } else { 1 };
+        if self.waiting { return AfterSync::Nothing; }
+        if self.failed > RETRIES { return AfterSync::GiveUp; }
+        self.waiting = true;
+        AfterSync::RetryLater
+    }
+    /// The waiting re-sync starts now.
+    fn fired(&mut self) { self.waiting = false; }
+}
+
+static RETRY: Mutex<Retry> = Mutex::new(Retry { failed: 0, waiting: false });
+
 /// The specs the stage opened its windows with.
 static OPENED: Mutex<Vec<LayerSpec>> = Mutex::new(Vec::new());
 
@@ -334,13 +365,34 @@ fn load_saved(app: &AppHandle) -> (Settings, StageState) {
 /// Opens, keeps or closes the layer windows so that they match `plan_layers` for the current
 /// screens and saved state: a layer whose rect or scene changed is closed and opened again.
 /// Safe to call at any time: calls never overlap, and a call during a sync makes it run once more.
-pub async fn sync(app: &AppHandle) -> Result<(), String> {
+/// A sync that fails is retried a few times (`Retry`).
+pub async fn sync(app: &AppHandle) -> Result<(), String> { sync_as(app, false).await }
+
+async fn sync_as(app: &AppHandle, retry: bool) -> Result<(), String> {
     if !lock(&SERIAL).begin() { return Ok(()); }
-    loop {
+    let result = loop {
         let result = sync_once(app).await;
-        if !lock(&SERIAL).another_pass() { return result; }
+        if !lock(&SERIAL).another_pass() { break result; }
         if let Err(e) = result { diag::log(format!("stage: {e}")); }
+    };
+    let next = lock(&RETRY).after_sync(result.is_ok(), retry);
+    match next {
+        AfterSync::Nothing => {}
+        AfterSync::RetryLater => schedule_retry(app),
+        AfterSync::GiveUp => diag::log(format!("stage: still failing after {RETRIES} retries; trying again at the next screen change or launch")),
     }
+    result
+}
+
+/// Runs a re-sync after `RETRY_DELAY`.
+fn schedule_retry(app: &AppHandle) {
+    diag::log(format!("stage: the sync failed; trying again in {} s", RETRY_DELAY.as_secs()));
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(RETRY_DELAY).await;
+        lock(&RETRY).fired();
+        if let Err(e) = sync_as(&app, true).await { diag::log(format!("stage: {e}")); }
+    });
 }
 
 async fn sync_once(app: &AppHandle) -> Result<(), String> {
@@ -534,6 +586,46 @@ mod tests {
         assert!(!s.another_pass(), "and only one");
         assert!(s.begin(), "free again");
         assert!(!s.another_pass());
+    }
+    #[test] fn a_failed_sync_is_retried_at_most_three_times_in_a_row() {
+        let mut r = Retry::default();
+        assert_eq!(r.after_sync(false, false), AfterSync::RetryLater, "a layer did not open");
+        for n in 2..=RETRIES {
+            r.fired();
+            assert_eq!(r.after_sync(false, true), AfterSync::RetryLater, "retry {n} is scheduled");
+        }
+        r.fired();
+        assert_eq!(r.after_sync(false, true), AfterSync::GiveUp, "the last retry failed too");
+    }
+    #[test] fn retries_end_on_success_and_never_run_forever() {
+        let mut r = Retry::default();
+        assert_eq!(r.after_sync(false, false), AfterSync::RetryLater);
+        r.fired();
+        assert_eq!(r.after_sync(true, true), AfterSync::Nothing, "the retry worked");
+        // Failing over and over: only RETRIES re-syncs are ever scheduled.
+        let mut scheduled = 0;
+        let mut retry = false;
+        for _ in 0..100 {
+            match r.after_sync(false, retry) {
+                AfterSync::RetryLater => { scheduled += 1; r.fired(); retry = true; }
+                _ => break,
+            }
+        }
+        assert_eq!(scheduled, usize::from(RETRIES));
+    }
+    #[test] fn a_sync_for_another_reason_starts_a_new_series() {
+        let mut r = Retry::default();
+        assert_eq!(r.after_sync(false, false), AfterSync::RetryLater);
+        for _ in 0..RETRIES { r.fired(); r.after_sync(false, true); }
+        assert_eq!(r.after_sync(false, false), AfterSync::RetryLater, "a screen change failed: retried again");
+    }
+    #[test] fn only_one_retry_waits_at_a_time() {
+        let mut r = Retry::default();
+        assert_eq!(r.after_sync(false, false), AfterSync::RetryLater);
+        assert_eq!(r.after_sync(false, false), AfterSync::Nothing, "a screen change failed while a retry waits");
+        r.fired();
+        assert_eq!(r.after_sync(false, true), AfterSync::RetryLater);
+        assert_eq!(r.after_sync(true, false), AfterSync::Nothing);
     }
     #[test] fn the_layer_page_knows_every_stage_scene() {
         let page = include_str!("../../src/lab/hash.ts");
