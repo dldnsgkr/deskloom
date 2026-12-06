@@ -23,15 +23,24 @@ fn rects_of(label: &str) -> Vec<Rect> {
     RECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(label)).cloned().unwrap_or_default()
 }
 
-/// True when (px, py), in physical screen px, is inside any region of `m` (all windows).
-fn over_in(m: &HashMap<String, Vec<Rect>>, px: i32, py: i32) -> bool {
-    m.values().any(|rects| hit_any(px, py, rects))
+/// True when (px, py), in physical screen px, is inside a region of a window `live` accepts.
+fn over_in(m: &HashMap<String, Vec<Rect>>, live: &dyn Fn(&str) -> bool, px: i32, py: i32) -> bool {
+    m.iter().any(|(label, rects)| live(label) && hit_any(px, py, rects))
 }
 
-/// True when the point is inside a click region of any window (a widget or the character). Same space as
-/// the polling thread's cursor and the regions themselves: physical px, global (Tauri's monitor space).
+/// Drops the regions of windows that are gone.
+fn forget<'a>(m: &mut HashMap<String, Vec<Rect>>, labels: impl IntoIterator<Item = &'a str>) {
+    for l in labels { m.remove(l); }
+}
+
+/// True when the point is inside a click region of any window that is currently watched (a widget or the
+/// character; a closed window or a label nobody watches does not shield). Same space as the polling
+/// thread's cursor and the regions themselves: physical px, global (Tauri's monitor space).
+/// Lock order is `WATCHED` then `RECTS`, as in the polling thread.
 pub fn over_any(px: i32, py: i32) -> bool {
-    RECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| over_in(m, px, py))
+    let reg = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let live = |l: &str| reg.items.iter().any(|w| w.label == l && !w.closed.load(Ordering::SeqCst));
+    RECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| over_in(m, &live, px, py))
 }
 
 /// Remembers whether the window currently ignores the mouse and says when that has to change.
@@ -88,7 +97,12 @@ static WATCHED: Mutex<Registry> = Mutex::new(Registry { items: Vec::new(), runni
 /// One polling pass: drops destroyed windows, then returns the windows whose ignore flag must change.
 /// `cursor` is the global cursor in physical px (None: unknown, so everything stays click-through).
 fn poll_once(reg: &mut Registry, cursor: Option<(i32, i32)>) -> Vec<(WebviewWindow, String, bool)> {
+    let gone: Vec<String> = reg.items.iter().filter(|w| w.closed.load(Ordering::SeqCst)).map(|w| w.label.clone()).collect();
     reg.items.retain(|w| !w.closed.load(Ordering::SeqCst));
+    // A label that was reopened already replaced its dead item in `start`, so it is not in `gone`.
+    if !gone.is_empty() {
+        if let Some(m) = RECTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { forget(m, gone.iter().map(String::as_str)); }
+    }
     let mut changes = Vec::new();
     for w in reg.items.iter_mut() {
         let over = cursor.is_some_and(|(x, y)| hit_any(x, y, &rects_of(&w.label)));
@@ -152,23 +166,33 @@ pub fn start(window: WebviewWindow) {
 mod tests {
     use super::*;
 
+    #[test] fn regions_of_closed_or_unwatched_windows_do_not_count() {
+        let mut m: HashMap<String, Vec<Rect>> = HashMap::new();
+        m.insert("w-all".into(), vec![Rect { x: 0, y: 0, w: 100, h: 100 }]);
+        m.insert("ch".into(), vec![Rect { x: 200, y: 0, w: 100, h: 100 }]);
+        let live = |l: &str| l == "ch";
+        assert!(!over_in(&m, &live, 50, 50), "w-all is closed");
+        assert!(over_in(&m, &live, 250, 50));
+        forget(&mut m, ["w-all"]);
+        assert!(!m.contains_key("w-all"));
+        assert!(m.contains_key("ch"));
+    }
     #[test] fn over_any_is_start_inclusive_end_exclusive_across_windows() {
         let mut m: HashMap<String, Vec<Rect>> = HashMap::new();
         m.insert("a".into(), vec![Rect { x: 100, y: 100, w: 10, h: 10 }]);
         m.insert("b".into(), vec![Rect { x: -50, y: 0, w: 20, h: 20 }]);
-        assert!(over_in(&m, 100, 100));
-        assert!(over_in(&m, 109, 109));
-        assert!(!over_in(&m, 110, 105), "the end edge is outside");
-        assert!(!over_in(&m, 105, 110));
-        assert!(over_in(&m, -40, 5), "a region of another window on a left monitor");
-        assert!(!over_in(&m, 0, 0));
+        assert!(over_in(&m, &|_| true, 100, 100));
+        assert!(over_in(&m, &|_| true, 109, 109));
+        assert!(!over_in(&m, &|_| true, 110, 105), "the end edge is outside");
+        assert!(!over_in(&m, &|_| true, 105, 110));
+        assert!(over_in(&m, &|_| true, -40, 5), "a region of another window on a left monitor");
+        assert!(!over_in(&m, &|_| true, 0, 0));
     }
     #[test] fn over_any_reads_the_registered_regions_and_forgets_cleared_ones() {
         set_rects("t-over", vec![Rect { x: 70000, y: 70000, w: 10, h: 10 }]);
-        assert!(over_any(70005, 70005));
-        assert!(!over_any(70010, 70005));
-        set_rects("t-over", vec![]);
+        // Reported but never watched: no shield.
         assert!(!over_any(70005, 70005));
+        set_rects("t-over", vec![]);
     }
 
     #[test] fn first_answer_is_always_reported() {

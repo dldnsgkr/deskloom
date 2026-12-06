@@ -40,8 +40,9 @@ const POLL_INTERVAL: f64 = 1.0 / 60.0;
 
 /// The poll runs only while a background listens, our app is active and no window is key: then AppKit
 /// delivers mouse moves to neither monitor. In every other state the monitors cover it for free.
-pub(crate) fn should_poll(bg_open: bool, active: bool, has_key: bool) -> bool {
-    bg_open && active && !has_key
+/// A background that is hidden (paused, covered) has nothing to react, so it does not poll either.
+pub(crate) fn should_poll(bg_open: bool, bg_visible: bool, active: bool, has_key: bool) -> bool {
+    bg_open && bg_visible && active && !has_key
 }
 
 /// `x = mon.x + (pt.x − screen.minX) × scale`, `y = mon.y + (screen.maxY − pt.y) × scale`, using the
@@ -171,7 +172,7 @@ pub(crate) fn sync_poll() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     let bg_open = STATE.with(|c| c.borrow().is_some());
-    let want = should_poll(bg_open, app.isActive(), app.keyWindow().is_some());
+    let want = should_poll(bg_open, crate::watch::any_background_visible(), app.isActive(), app.keyWindow().is_some());
     let running = POLL.with(|p| p.borrow().is_some());
     if want == running { return; }
     if !want {
@@ -186,7 +187,7 @@ pub(crate) fn sync_poll() {
         let app = NSApplication::sharedApplication(mtm);
         let state = STATE.with(|c| c.borrow().clone());
         match state {
-            Some(s) if should_poll(true, app.isActive(), app.keyWindow().is_some()) => s.on_poll(),
+            Some(s) if should_poll(true, crate::watch::any_background_visible(), app.isActive(), app.keyWindow().is_some()) => s.on_poll(),
             _ => sync_poll(),
         }
     });
@@ -206,21 +207,22 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         screens::watch(mtm);
         if MONITOR.with(|m| m.borrow().is_some()) { return Ok(()); }
         let state = Rc::new(PointerState::new(app2));
-        STATE.with(|c| *c.borrow_mut() = Some(state.clone()));
+        let state_for_poll = state.clone();
         // LeftMouseUp too, so `down` goes back to false on release without waiting for the next move.
         let mask = NSEventMask::MouseMoved | NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
         let global = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_handler(state.clone()))
             .ok_or_else(|| "addGlobalMonitorForEvents returned nil".to_string())?;
         // SAFETY: the handler returns the event it was given, which is a valid pointer.
-        let local = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_handler(state)) };
+        let local = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_handler(state.clone())) };
         let Some(local) = local else {
-            STATE.with(|c| *c.borrow_mut() = None);
             // SAFETY: the token came from addGlobalMonitorForEvents and is removed once.
             unsafe { NSEvent::removeMonitor(&global) };
             return Err("addLocalMonitorForEvents returned nil".to_string());
         };
         MONITOR.with(|m| *m.borrow_mut() = Some(global));
         LOCAL_MONITOR.with(|m| *m.borrow_mut() = Some(local));
+        // Only now: STATE says "monitors are installed", which the poll's start condition relies on.
+        STATE.with(|c| *c.borrow_mut() = Some(state_for_poll));
         diag::log("desktop pointer: global and local mouse monitors installed");
         sync_poll();
         Ok(())
@@ -253,11 +255,12 @@ pub fn stop() {
 mod tests {
     use super::*;
 
-    #[test] fn polls_only_when_a_background_is_open_the_app_is_active_and_no_window_is_key() {
-        assert!(should_poll(true, true, false));
-        assert!(!should_poll(false, true, false), "no background");
-        assert!(!should_poll(true, false, false), "another app is active: the global monitor works");
-        assert!(!should_poll(true, true, true), "a key window: the local monitor works");
+    #[test] fn polls_only_when_a_visible_background_is_open_the_app_is_active_and_no_window_is_key() {
+        assert!(should_poll(true, true, true, false));
+        assert!(!should_poll(false, true, true, false), "no background");
+        assert!(!should_poll(true, false, true, false), "every background hidden or paused");
+        assert!(!should_poll(true, true, false, false), "another app is active: the global monitor works");
+        assert!(!should_poll(true, true, true, true), "a key window: the local monitor works");
     }
 
     // Primary 1440x900 @2x at the origin; a 1920x1080 @1x screen to its right, bottoms aligned.

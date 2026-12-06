@@ -49,6 +49,11 @@ pub fn visibility_state(label: String) -> VisibilityState {
     { let _ = label; state_for(None) }
 }
 
+/// False only when background layers have been decided and all of them are hidden; with no decision
+/// yet a layer counts as visible, as in `state_for`. Readable from any thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn any_background_visible() -> bool { macos::any_background_visible() }
+
 mod cover;
 
 #[cfg(target_os = "macos")]
