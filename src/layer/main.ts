@@ -2,6 +2,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { createVisibilityGate } from './visibility';
+import { createFpsCap } from './fps-cap';
 import { createFrameLoop } from '../core/frame-loop';
 import { parseLayerHash } from '../lab/hash';
 import '../lab/scenes/index';
@@ -55,6 +56,8 @@ try {
 
 if (parsed) {
   const { scene: sceneName } = parsed;
+  // The cap: the hash value first, then the run state's (pulled once, then `fps-cap` events). Without
+  // Tauri (dev browser) it stays at the hash value.
   let fps: number = parsed.fps;
   let visible = true;
   let scene: Scene;
@@ -117,14 +120,19 @@ if (parsed) {
       clearTimeout(settle);
       settle = setTimeout(() => { void refresh(); }, 250);
     });
-    void listen<{ fps: number }>('lab-fps', ({ payload }) => {
-      fps = payload.fps;
+    // The listeners go first, then the page asks for the state it may have missed.
+    const capRegistered = listen<{ fps: number }>('fps-cap', ({ payload }) => cap.apply(payload.fps));
+    const cap = createFpsCap(fps, async () => {
+      await capRegistered;
+      return invoke<number>('fps_cap_state');
+    });
+    cap.onChange((v) => {
+      fps = v;
       syncRunning();
       if (fps === 0) { loop.stop(); drawOnce(); return; }
       applyCap();
       tryStart();
     });
-    // The listener goes first, then the page asks for the state it may have missed.
     const registered = listen<{ label: string; visible: boolean; reason: string }>('visibility', ({ payload }) => {
       if (payload.label === win.label) gate.apply(payload);
     });

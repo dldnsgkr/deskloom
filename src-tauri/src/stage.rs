@@ -6,7 +6,7 @@ use crate::geometry::Rect;
 use crate::layers::{self, AttachOptions, LayerKind, WinWidgetHost};
 use crate::screens::{self, Screen};
 use crate::store::{self, Background, Settings, StageState};
-use crate::{clickthrough, diag, input, watch};
+use crate::{clickthrough, diag, input, runstate, watch};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 #[cfg(target_os = "macos")]
@@ -168,7 +168,7 @@ pub fn mark_closing(closing: impl Fn(&str) -> bool) {
 }
 
 #[cfg(windows)]
-fn reopen_when_host_dies(win: &tauri::WebviewWindow, spec: &LayerSpec, fps: u8, host: WinWidgetHost) {
+fn reopen_when_host_dies(win: &tauri::WebviewWindow, spec: &LayerSpec, host: WinWidgetHost) {
     use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
     let closing = Arc::new(AtomicBool::new(false));
     {
@@ -197,7 +197,7 @@ fn reopen_when_host_dies(win: &tauri::WebviewWindow, spec: &LayerSpec, fps: u8, 
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             if closing.load(Ordering::SeqCst) { return; }
-            match open_layer(&app, &spec, fps, &AttachOptions { win_widget_host: host }) {
+            match open_layer(&app, &spec, &AttachOptions { win_widget_host: host }) {
                 Ok(()) => diag::log(format!("{label} reopened")),
                 Err(e) => diag::log(format!("{label} reopen failed: {e}")),
             }
@@ -207,11 +207,12 @@ fn reopen_when_host_dies(win: &tauri::WebviewWindow, spec: &LayerSpec, fps: u8, 
 
 /// Opens the window `spec` describes: places it, attaches it to the desktop layer, starts the
 /// visibility watch and (for a click-through window) click-through, then shows it. The page draws
-/// `spec.scene` at `fps` (0: drawn once, then stopped). Watch and click-through drop the window
+/// `spec.scene` at the current cap (`runstate`; 0: drawn once, then stopped). Watch and click-through drop the window
 /// themselves when it is destroyed.
-pub fn open_layer(app: &AppHandle, spec: &LayerSpec, fps: u8, opts: &AttachOptions) -> Result<(), String> {
+pub fn open_layer(app: &AppHandle, spec: &LayerSpec, opts: &AttachOptions) -> Result<(), String> {
     let label = spec.label.as_str();
-    let url = format!("layer.html#scene={}&fps={fps}", spec.scene);
+    // The hash is the first value; the page then asks for the cap and listens for `fps-cap`.
+    let url = format!("layer.html#scene={}&fps={}", spec.scene, runstate::current());
     let win = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
         .transparent(true).decorations(false).shadow(false).resizable(false)
         .skip_taskbar(true).visible_on_all_workspaces(true).focused(false).visible(false)
@@ -224,7 +225,7 @@ pub fn open_layer(app: &AppHandle, spec: &LayerSpec, fps: u8, opts: &AttachOptio
             diag::log(format!("attach {label}: {} {}", report.method, report.detail));
             #[cfg(windows)]
             if matches!(report.method.as_str(), "win-legacy-workerw" | "win-progman" | "win-widget-desktop-child") {
-                reopen_when_host_dies(&win, spec, fps, opts.win_widget_host);
+                reopen_when_host_dies(&win, spec, opts.win_widget_host);
             }
             diag::record_attach(report);
         }
@@ -348,10 +349,9 @@ async fn sync_once(app: &AppHandle) -> Result<(), String> {
     // A planned window that is gone may still be waiting to be reopened with its old spec.
     #[cfg(windows)]
     mark_closing(|l| to_open.iter().any(|s| s.label.as_str() == l));
-    let fps = args.forced_fps.unwrap_or(60);
     let opts = AttachOptions { win_widget_host: WinWidgetHost::Bottom };
     for spec in &to_open {
-        match open_layer(app, spec, fps, &opts) {
+        match open_layer(app, spec, &opts) {
             Ok(()) => lock(&OPENED).push(spec.clone()),
             Err(e) => errors.push(e),
         }

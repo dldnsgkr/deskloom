@@ -1,10 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
-import { emit, listen } from '@tauri-apps/api/event';
+import { listen } from '@tauri-apps/api/event';
 import { getAllWindows } from '@tauri-apps/api/window';
 
 type Kind = 'background' | 'widget' | 'character';
 const app = document.querySelector<HTMLElement>('#app')!;
-let fps: 0 | 30 | 60 = 60;
 let host: 'bottom' | 'desktop-child' = 'bottom';
 let bgScene: 'rain-gl' | 'rain-window' = 'rain-gl';
 
@@ -35,7 +34,7 @@ function button(parent: HTMLElement, label: string, onClick: () => Promise<unkno
   return b;
 }
 const open = (kind: Kind, widgets: 'per-window' | 'one-window' = 'per-window') =>
-  invoke<string[]>('lab_open', { spec: { kind, widgets, winWidgetHost: host, fps, bgScene } })
+  invoke<string[]>('lab_open', { spec: { kind, widgets, winWidgetHost: host, bgScene } })
     .then((names) => setStatus(`열린 창: ${names.join(', ')}`));
 const close = (prefix: string) => invoke('lab_close', { prefix }).then(() => forget((label) => label.startsWith(prefix)));
 
@@ -72,8 +71,8 @@ button(gl, '글래스 시험 열기', () => invoke('lab_open_special', { name: '
   .then(() => setStatus('글래스 시험: 배경 still + 위젯 층 w-glass')));
 
 const fp = section('초당 횟수');
-for (const [label, v] of [['60', 60], ['30', 30], ['멈춤', 0]] as const) {
-  button(fp, label, async () => { fps = v; await emit('lab-fps', { fps: v }); setStatus(`초당 횟수: ${label}`); });
+for (const [label, v] of [['시스템 따름', null], ['60', 60], ['30', 30], ['멈춤', 0]] as const) {
+  button(fp, label, async () => { await invoke('lab_force_fps', { fps: v }); setStatus(`초당 횟수: ${label}`); });
 }
 
 const st = section('상태');

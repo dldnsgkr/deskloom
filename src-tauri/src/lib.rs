@@ -7,6 +7,8 @@ mod input;
 mod lab;
 mod layers;
 mod main_thread;
+mod power;
+mod runstate;
 mod screens;
 mod stage;
 mod store;
@@ -21,10 +23,12 @@ pub fn run() {
     let mode = stage::mode_from_args(&args);
     diag::log(format!("mode: {mode:?}"));
     let mut preset = if mode == Mode::Lab { lab::parse_lab_args(&args) } else { None };
+    // The start cap: `--fps=` in either mode; a lab preset without a valid one measures at 60.
+    runstate::init(stage::stage_args(&args).forced_fps.or(preset.as_ref().map(|p| p.fps)));
     let lab_window = mode == Mode::Lab && lab::wants_lab_window(&args);
     #[allow(unused_mut)] // only macOS changes the app before it runs
     let mut app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![lab::lab_open, lab::lab_close, lab::lab_open_special, lab::lab_set_hit_rects, diag::diag_report, watch::visibility_state])
+        .invoke_handler(tauri::generate_handler![lab::lab_open, lab::lab_close, lab::lab_open_special, lab::lab_set_hit_rects, diag::diag_report, watch::visibility_state, runstate::fps_cap_state, runstate::lab_force_fps])
         .setup(move |app| {
             match (mode, lab_window) {
                 (Mode::Lab, true) => lab::open_lab_window(app.handle())?,
@@ -47,12 +51,12 @@ pub fn run() {
     if mode == Mode::Stage { app.set_activation_policy(tauri::ActivationPolicy::Accessory); }
     app.run(move |app, event| match event {
         // The screen list can be empty during setup on macOS, so layers open once the loop is ready.
-        tauri::RunEvent::Ready => match mode {
+        tauri::RunEvent::Ready => { runstate::start(app.clone()); match mode {
             Mode::Stage => { tauri::async_runtime::spawn(stage::start(app.clone())); }
             Mode::Lab => if let Some(preset) = preset.take() {
                 tauri::async_runtime::spawn(lab::open_preset(app.clone(), preset));
             },
-        },
+        } }
         // The stage stays when its last window closes (code None). An exit the app asks for itself
         // (`AppHandle::exit`, code Some) goes through.
         tauri::RunEvent::ExitRequested { code: None, api, .. } if mode == Mode::Stage => {

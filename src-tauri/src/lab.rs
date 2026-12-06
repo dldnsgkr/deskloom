@@ -13,7 +13,7 @@ pub enum WidgetLayout { #[default] PerWindow, OneWindow }
 /// `one_bg`: the background goes on the primary monitor only (absent in the lab's requests: every monitor).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LabSpec { pub kind: LayerKind, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost, pub fps: u8, pub bg_scene: Option<String>, #[serde(default)] pub one_bg: bool }
+pub struct LabSpec { pub kind: LayerKind, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost, pub bg_scene: Option<String>, #[serde(default)] pub one_bg: bool }
 
 /// The background scene for a requested name; anything unknown falls back to the WebGL one.
 fn background_scene(requested: Option<&str>) -> &'static str {
@@ -113,7 +113,7 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
             let scene = background_scene(spec.bg_scene.as_deref());
             for (i, m) in monitors.iter().enumerate() {
                 let layer = stage::background_spec(i, m, scene);
-                stage::open_layer(app, &layer, spec.fps, &opts)?;
+                stage::open_layer(app, &layer, &opts)?;
                 made.push(layer.label);
             }
             if let Err(e) = input::start(app) { diag::log(format!("desktop pointer start failed: {e}")); }
@@ -123,7 +123,7 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
             match spec.widgets {
                 WidgetLayout::OneWindow => {
                     let layer = stage::widgets_spec(&primary);
-                    stage::open_layer(app, &layer, spec.fps, &opts)?;
+                    stage::open_layer(app, &layer, &opts)?;
                     made.push(layer.label);
                 }
                 // Lab only: one window per widget, for comparing with the one-window layout.
@@ -139,7 +139,7 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
                             rect: Rect { x: f.x + (lx * s).round() as i32, y: f.y + (ly * s).round() as i32, w, h },
                             scale: s, click_through: false,
                         };
-                        stage::open_layer(app, &layer, spec.fps, &opts)?;
+                        stage::open_layer(app, &layer, &opts)?;
                         made.push(layer.label);
                     }
                 }
@@ -148,7 +148,7 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
         LayerKind::Character => {
             close_prefix(app, "ch").await?;
             let layer = stage::character_spec(&primary);
-            stage::open_layer(app, &layer, spec.fps, &opts)?;
+            stage::open_layer(app, &layer, &opts)?;
             made.push(layer.label);
         }
     }
@@ -191,7 +191,7 @@ async fn open_glass(app: &AppHandle, host: WinWidgetHost) -> Result<(), String> 
     let primary = monitors[0];
     close_prefix(app, "bg-").await?;
     for (i, m) in monitors.iter().enumerate() {
-        stage::open_layer(app, &stage::background_spec(i, m, "still"), 0, &opts)?;
+        stage::open_layer(app, &stage::background_spec(i, m, "still"), &opts)?;
     }
     if !app.webview_windows().keys().any(|l| l.starts_with("bg-")) { input::stop(); }
     close_prefix(app, "w-").await?;
@@ -200,7 +200,7 @@ async fn open_glass(app: &AppHandle, host: WinWidgetHost) -> Result<(), String> 
     let (w, h) = ((608.0 * s).round() as i32, (320.0 * s).round() as i32);
     let rect = Rect { x: f.x + (f.w - w) / 2, y: f.y + (f.h - h) / 2, w, h };
     let glass = LayerSpec { label: "w-glass".into(), scene: "glass-test".into(), kind: LayerKind::Widget, rect, scale: s, click_through: false };
-    stage::open_layer(app, &glass, 60, &opts)
+    stage::open_layer(app, &glass, &opts)
 }
 
 /// Lab experiments that are not a plain layer: "mockup-a|b|c" and "glass".
@@ -229,7 +229,7 @@ pub fn lab_set_hit_rects(_app: AppHandle, label: String, rects: Vec<crate::geome
 
 pub async fn open_preset(app: AppHandle, p: LabPreset) {
     for kind in [LayerKind::Background, LayerKind::Widget, LayerKind::Character] {
-        let spec = LabSpec { kind, widgets: p.widgets, win_widget_host: p.win_widget_host, fps: p.fps, bg_scene: None, one_bg: p.one_bg };
+        let spec = LabSpec { kind, widgets: p.widgets, win_widget_host: p.win_widget_host, bg_scene: None, one_bg: p.one_bg };
         if let Err(e) = do_open(&app, &spec).await { diag::log(format!("preset open failed: {e}")); }
     }
 }
