@@ -83,8 +83,32 @@ pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
     T::default()
 }
 
+/// What `<dir>/<name>` is, for a caller that is about to write it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    /// No file: a first run.
+    Missing,
+    /// A file this build wrote or can replace (also an unreadable or broken one, which `load` moves aside).
+    Ours,
+    /// A file with a greater `version`: `save` must not replace it.
+    Newer,
+}
+
+/// Looks at `<dir>/<name>` without changing it. An unreadable path counts as `Ours`, like `load` treats it.
+pub fn status(dir: &Path, name: &str) -> FileStatus {
+    let bytes = match fs::read(dir.join(name)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return FileStatus::Missing,
+        Err(_) => return FileStatus::Ours,
+    };
+    let newer = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("version").and_then(|n| n.as_u64()))
+        .is_some_and(|n| n > u64::from(CURRENT_VERSION));
+    if newer { FileStatus::Newer } else { FileStatus::Ours }
+}
+
 /// Writes `<dir>/<name>` through a temp file and a rename, creating the folder if needed.
-#[allow(dead_code)] // first caller arrives with the stage startup
 pub fn save<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let json = serde_json::to_string_pretty(value).map_err(|e| format!("serialize {name}: {e}"))?;
@@ -256,5 +280,18 @@ mod tests {
         let t = TempDir::new();
         fs::write(t.0.join("state.json"), "{\"version\":1,\"widgetsOn\":false}").unwrap();
         assert!(!load::<StageState>(&t.0, "state.json").widgets_on);
+    }
+
+    #[test]
+    fn status_tells_missing_ours_and_newer_apart() {
+        let t = TempDir::new();
+        assert_eq!(status(&t.0, "settings.json"), FileStatus::Missing);
+        save(&t.0, "settings.json", &Settings::default()).unwrap();
+        assert_eq!(status(&t.0, "settings.json"), FileStatus::Ours);
+        fs::write(t.0.join("settings.json"), "{broken").unwrap();
+        assert_eq!(status(&t.0, "settings.json"), FileStatus::Ours);
+        fs::write(t.0.join("settings.json"), "{\"version\":99,\"x\":[1]}").unwrap();
+        assert_eq!(status(&t.0, "settings.json"), FileStatus::Newer);
+        assert!(fs::read_to_string(t.0.join("settings.json")).unwrap().contains("99"));
     }
 }

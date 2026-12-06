@@ -12,6 +12,7 @@ mod runstate;
 mod screens;
 mod stage;
 mod store;
+mod tray;
 mod watch;
 
 use stage::Mode;
@@ -26,8 +27,22 @@ pub fn run() {
     // The start cap: `--fps=` in either mode; a lab preset without a valid one measures at 60.
     runstate::init(stage::stage_args(&args).forced_fps.or(preset.as_ref().map(|p| p.fps)));
     let lab_window = mode == Mode::Lab && lab::wants_lab_window(&args);
+    let mut builder = tauri::Builder::default();
+    // Stage mode only, so a measurement run and the lab can start beside a running stage.
+    // The single-instance plugin goes first: a second launch must end before anything else starts.
+    if mode == Mode::Stage {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                diag::log("second launch; syncing the stage once");
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = stage::sync(&app).await { diag::log(format!("stage: {e}")); }
+                });
+            }))
+            .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None));
+    }
     #[allow(unused_mut)] // only macOS changes the app before it runs
-    let mut app = tauri::Builder::default()
+    let mut app = builder
         .invoke_handler(tauri::generate_handler![lab::lab_open, lab::lab_close, lab::lab_open_special, lab::lab_set_hit_rects, diag::diag_report, watch::visibility_state, runstate::fps_cap_state, runstate::lab_force_fps])
         .setup(move |app| {
             match (mode, lab_window) {
@@ -52,7 +67,10 @@ pub fn run() {
     app.run(move |app, event| match event {
         // The screen list can be empty during setup on macOS, so layers open once the loop is ready.
         tauri::RunEvent::Ready => { runstate::start(app.clone()); match mode {
-            Mode::Stage => { tauri::async_runtime::spawn(stage::start(app.clone())); }
+            Mode::Stage => {
+                if let Err(e) = tray::create(app) { diag::log(format!("tray: create failed: {e}")); }
+                tauri::async_runtime::spawn(stage::start(app.clone()));
+            }
             Mode::Lab => if let Some(preset) = preset.take() {
                 tauri::async_runtime::spawn(lab::open_preset(app.clone(), preset));
             },

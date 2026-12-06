@@ -73,13 +73,11 @@ pub fn start(app: AppHandle) {
 }
 
 /// The tray menu's pause switch.
-#[allow(dead_code)] // its caller comes with the tray menu
 pub fn set_paused(app: &AppHandle, paused: bool) {
     let changed = state().set_paused(paused);
     announce(app, changed);
 }
 
-#[allow(dead_code)] // its caller comes with the tray menu
 pub fn is_paused() -> bool { state().paused }
 
 /// The cap now.

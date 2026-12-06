@@ -1,0 +1,117 @@
+    Updating crates.io index
+     Locking 113 packages to highest Rust 1.100.0 compatible versions
+      Adding async-broadcast v0.7.2
+      Adding async-channel v2.5.0
+      Adding async-executor v1.14.1
+      Adding async-io v2.6.0
+      Adding async-lock v3.5.0
+      Adding async-process v2.6.0
+      Adding async-recursion v1.2.0
+      Adding async-signal v0.2.15
+      Adding async-task v4.8.0
+      Adding async-trait v0.1.92
+    Updating atk v0.18.2 -> v0.19.0
+    Updating atk-sys v0.18.2 -> v0.19.0
+      Adding auto-launch v0.5.0
+      Adding blocking v1.7.0
+      Adding byteorder-lite v0.1.0
+    Updating cairo-rs v0.18.5 -> v0.22.11
+    Updating cairo-sys-rs v0.18.2 -> v0.22.9
+    Updating cargo-platform v0.1.9 -> v0.3.3
+    Updating cargo_metadata v0.19.2 -> v0.23.1
+    Updating cfg-expr v0.15.8 -> v0.20.11
+      Adding concurrent-queue v2.5.0
+      Adding dirs v4.0.0
+      Adding dirs-sys v0.3.7
+      Adding dom_query v0.30.0
+      Adding endi v1.1.1
+      Adding enumflags2 v0.7.12
+      Adding enumflags2_derive v0.7.12
+      Adding errno v0.3.15
+      Adding event-listener v5.4.2
+      Adding event-listener-strategy v0.5.4
+      Adding futures-lite v2.7.0
+    Updating gdk v0.18.2 -> v0.19.0
+    Updating gdk-pixbuf v0.18.5 -> v0.22.11
+    Updating gdk-pixbuf-sys v0.18.0 -> v0.22.9
+    Updating gdk-sys v0.18.2 -> v0.19.0
+    Updating gdkwayland-sys v0.18.2 -> v0.19.0
+    Updating gdkx11 v0.18.2 -> v0.19.0
+    Updating gdkx11-sys v0.18.2 -> v0.19.0
+      Adding getrandom v0.2.17
+    Updating gio v0.18.4 -> v0.22.11
+    Updating gio-sys v0.18.1 -> v0.22.11
+    Updating glib v0.18.5 -> v0.22.11
+    Updating glib-macros v0.18.5 -> v0.22.11
+    Updating glib-sys v0.18.1 -> v0.22.11
+    Updating gobject-sys v0.18.0 -> v0.22.9
+    Updating gtk v0.18.2 -> v0.19.0
+    Updating gtk-sys v0.18.2 -> v0.19.0
+    Updating gtk3-macros v0.18.2 -> v0.19.0
+      Adding hermit-abi v0.5.3
+      Adding image v0.25.10
+    Updating javascriptcore-rs v1.1.2 -> v2.1.0
+    Updating javascriptcore-rs-sys v1.1.1 -> v2.1.0
+    Updating json-patch v4.2.0 -> v5.0.0
+    Updating jsonptr v0.7.1 -> v0.8.2
+    Updating libappindicator v0.9.0 -> v0.10.0
+    Updating libappindicator-sys v0.9.0 -> v0.10.0
+    Updating libloading v0.7.4 -> v0.9.1
+      Adding linux-raw-sys v0.12.1
+      Adding moxcms v0.8.1
+    Updating muda v0.20.0 -> v0.22.2
+      Adding ordered-stream v0.2.0
+    Updating pango v0.18.3 -> v0.22.9
+    Updating pango-sys v0.18.0 -> v0.22.11
+      Adding parking v2.2.1
+      Adding piper v0.2.5
+      Adding polling v3.12.0
+      Adding pxfm v0.1.30
+      Adding redox_users v0.4.6
+      Adding rustix v1.1.6
+      Adding signal-hook-registry v1.4.9
+    Updating soup3 v0.5.0 -> v0.9.0
+    Updating soup3-sys v0.5.0 -> v0.9.0
+      Adding system-deps v7.0.8
+      Adding system-deps v9.0.1
+    Updating tao v0.37.3 -> v0.38.0
+    Updating target-lexicon v0.12.16 -> v0.13.5 (available: v0.13.6)
+    Updating tauri v2.12.7 -> v2.13.0
+    Updating tauri-build v2.7.6 -> v2.8.0
+    Updating tauri-codegen v2.7.6 -> v2.8.0
+    Updating tauri-macros v2.7.6 -> v2.8.0
+      Adding tauri-plugin v2.8.0
+      Adding tauri-plugin-autostart v2.4.0 (available: v2.7.0)
+      Adding tauri-plugin-single-instance v2.3.0 (available: v2.5.5)
+    Updating tauri-runtime v2.12.4 -> v2.13.0
+    Updating tauri-runtime-wry v2.12.5 -> v2.13.0
+    Updating tauri-utils v2.10.4 -> v2.11.0
+      Adding tempfile v3.27.0
+      Adding tracing-attributes v0.1.31
+    Updating tray-icon v0.25.1 -> v0.27.0
+      Adding uds_windows v1.2.1
+    Updating webkit2gtk v2.0.2 -> v3.1.0
+    Updating webkit2gtk-sys v2.0.2 -> v3.1.0
+      Adding windows-link v0.101.0
+      Adding windows-sys v0.60.2
+      Adding windows-sys v0.101.0
+      Adding windows-targets v0.53.5
+      Adding windows_aarch64_gnullvm v0.53.1
+      Adding windows_aarch64_msvc v0.53.1
+      Adding windows_i686_gnu v0.53.1
+      Adding windows_i686_gnullvm v0.53.1
+      Adding windows_i686_msvc v0.53.1
+      Adding windows_x86_64_gnu v0.53.1
+      Adding windows_x86_64_gnullvm v0.53.1
+      Adding windows_x86_64_msvc v0.53.1
+      Adding winreg v0.10.1
+    Updating wry v0.57.3 -> v0.58.2
+      Adding zbus v5.19.0
+      Adding zbus_macros v5.19.0
+      Adding zbus_names v4.3.5
+      Adding zcheapstr v1.4.0
+      Adding zvariant v5.15.1
+      Adding zvariant_derive v5.15.1
+      Adding zvariant_utils v4.2.0
+ Downloading crates ...
+  Downloaded tauri-plugin-single-instance v2.3.0
