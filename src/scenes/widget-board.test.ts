@@ -1,9 +1,8 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
+import { rectsChanged } from '../core/hit-rect';
 import type { HitRect } from '../core/hit-rect';
 
-// The widget modules read `window` when imported; the node test environment has none.
-vi.hoisted(() => { (globalThis as { window?: unknown }).window = { devicePixelRatio: 1 }; });
-const { rectsChanged } = await import('./widget-board');
+// widget-board.ts re-exports rectsChanged; it lives in core so tests need no DOM.
 const r = (x: number, y: number, w: number, h: number): HitRect => ({ x, y, w, h });
 
 describe('rectsChanged', () => {

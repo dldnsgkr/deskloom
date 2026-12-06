@@ -1,5 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { invoke } from '@tauri-apps/api/core';
+import { createTauriHitReporter } from '../core/hit-reporter';
 import type { SceneFactory } from '../lab/scenes/types';
 import type { HitRect } from '../core/hit-rect';
 
@@ -71,6 +71,8 @@ export const walkerStripScene: SceneFactory = (root) => {
   const g = c.getContext('2d')!;
   g.imageSmoothingEnabled = false;
 
+  const reporter = '__TAURI_INTERNALS__' in window ? createTauriHitReporter() : null;
+  let sent: HitRect | null = null; // the last padded rectangle handed to the reporter (window CSS px)
   let dpr = 1;
   let sprites: HTMLCanvasElement[] = [];
   let spritePx = 0; // device px per sprite side
@@ -90,7 +92,8 @@ export const walkerStripScene: SceneFactory = (root) => {
     g.imageSmoothingEnabled = false;
     spritePx = Math.round(SPRITE * dpr);
     sprites = makeSprites(Math.max(1, Math.round(SCALE * dpr)));
-    last = null; lastKey = ''; // a resize cleared the canvas
+    last = null; lastKey = ''; sent = null; // a resize cleared the canvas
+    reporter?.dprChanged(); // a no-op unless the ratio changed the physical rectangles
     x = Math.min(x, Math.max(0, cssW - SPRITE));
   };
   resize();
@@ -99,40 +102,14 @@ export const walkerStripScene: SceneFactory = (root) => {
   const groundTop = (): number => cssH - SPRITE; // logical px
   const spriteRect = (): HitRect => ({ x, y: groundTop(), w: SPRITE, h: SPRITE }); // standing on the ground
 
-  const isTauri = '__TAURI_INTERNALS__' in window;
-  let origin = { x: 0, y: 0 }; // window position, physical screen px
-  let sent: HitRect | null = null;
   let gone = false;
-  let sending = false;
   let timers: number[] = [];
   let unlisten: (() => void) | undefined;
-  const win = isTauri ? getCurrentWindow() : null;
-  let originKnown = !isTauri;
-
-  const report = (rect: HitRect): void => {
-    if (!win || sending) return;
-    sending = true;
-    const rects: HitRect[] = [{
-      x: origin.x + Math.round(rect.x * dpr), y: origin.y + Math.round(rect.y * dpr), w: Math.round(rect.w * dpr), h: Math.round(rect.h * dpr),
-    }];
-    invoke('lab_set_hit_rects', { label: win.label, rects })
-      .then(() => { sent = rect; })
-      .catch(() => {})
-      .finally(() => { sending = false; });
-  };
-  const refreshOrigin = async (): Promise<void> => {
-    if (!win) return;
-    const pos = await win.outerPosition();
-    if (gone) return;
-    origin = { x: pos.x, y: pos.y };
-    originKnown = true;
-    sent = null; // the screen rectangle depends on the origin
-  };
-  if (win) {
+  if (reporter) {
     // The window is placed and attached right after it loads: read its position again a few times and on moves.
-    const safe = (): void => { void refreshOrigin().catch(() => {}); };
+    const safe = (): void => { void reporter.refreshOrigin().catch(() => {}); };
     timers = [0, 300, 1500].map((ms) => window.setTimeout(safe, ms));
-    void win.onMoved(() => safe()).then((u) => { if (gone) u(); else unlisten = u; });
+    void getCurrentWindow().onMoved(() => safe()).then((u) => { if (gone) u(); else unlisten = u; });
   }
 
   c.addEventListener('click', (e) => {
@@ -167,9 +144,9 @@ export const walkerStripScene: SceneFactory = (root) => {
         last = { x: px, y: py };
       }
 
-      if (originKnown) {
+      if (reporter) {
         const rect = nextHitRect(sent, spriteRect());
-        if (rect) report(rect);
+        if (rect) { sent = rect; reporter.set([rect]); }
       }
     },
     destroy() {
@@ -177,6 +154,7 @@ export const walkerStripScene: SceneFactory = (root) => {
       window.removeEventListener('resize', resize);
       timers.forEach((t) => window.clearTimeout(t));
       unlisten?.();
+      reporter?.dispose();
       c.remove();
     },
   };

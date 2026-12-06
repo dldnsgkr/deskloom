@@ -1,27 +1,18 @@
-import { getCurrentWindow } from '@tauri-apps/api/window';
-import { invoke } from '@tauri-apps/api/core';
 import { hourglassScene } from '../lab/scenes/hourglass';
 import { weatherScene } from '../lab/scenes/weather';
 import { calendarScene } from '../lab/scenes/calendar';
 import { noteScene } from '../lab/scenes/note';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { widgetSlots, SLOT_W, SLOT_H } from '../lab/scenes/widget-slots';
 import type { Scene, SceneFactory } from '../lab/scenes/types';
-import type { HitRect } from '../core/hit-rect';
+import { rectsChanged, type HitRect } from '../core/hit-rect';
+import { createTauriHitReporter } from '../core/hit-reporter';
 
 // Same layout as the per-window structure (lab.rs): four 240x280 slots, filled top to bottom from
 // the top-right corner and wrapping to a new column on the left (see widget-slots.ts).
 const WIDGETS = [hourglassScene, weatherScene, calendarScene, noteScene];
 
-const SAME_PX = 1; // differences below this many px count as the same rectangle
-
-/** True when the two lists differ by count or by 1px or more in any edge value. */
-export function rectsChanged(a: HitRect[], b: HitRect[]): boolean {
-  if (a.length !== b.length) return true;
-  return a.some((p, i) => {
-    const q = b[i];
-    return Math.abs(p.x - q.x) >= SAME_PX || Math.abs(p.y - q.y) >= SAME_PX || Math.abs(p.w - q.w) >= SAME_PX || Math.abs(p.h - q.h) >= SAME_PX;
-  });
-}
+export { rectsChanged };
 
 /** One big transparent window with all four widgets, drawn by one loop. The window is click-through
  *  except over the widgets; the Rust side toggles that from the rectangles reported here. The
@@ -31,22 +22,9 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
   const slots: HTMLElement[] = [];
   const scenes: Scene[] = [];
   const force: boolean[] = []; // a scene asked for a frame while the loop was stopped
-  WIDGETS.forEach((make, i) => {
-    const slot = document.createElement('div');
-    slot.style.cssText = `position:absolute;width:${SLOT_W}px;height:${SLOT_H}px`;
-    root.append(slot);
-    slots.push(slot);
-    force.push(true); // everything draws once
-    scenes.push(make(slot, { requestFrames() { force[i] = true; ctx.requestFrames(); } }));
-  });
-
-  const win = '__TAURI_INTERNALS__' in window ? getCurrentWindow() : null;
+  const isTauri = '__TAURI_INTERNALS__' in window;
+  const reporter = isTauri ? createTauriHitReporter() : null;
   let gone = false;
-  let origin = { x: 0, y: 0 }; // window position, physical screen px
-  let originKnown = false;
-  let tried: HitRect[] | null = null; // last list we tried to send (also after a failure)
-  let sending = false;
-  let dirty = false; // something changed while a report was in flight
 
   // Visible extent of each widget: the union of its children's boxes (not the whole 240x280 slot).
   const cssRects = (): HitRect[] => slots.flatMap((slot) => {
@@ -59,33 +37,29 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
     return r > l ? [{ x: l, y: t, w: r - l, h: b - t }] : [];
   });
 
-  const report = (rects: HitRect[]): void => {
-    if (!win) return;
-    if (sending) { dirty = true; return; }
-    sending = true;
-    tried = rects;
-    invoke('lab_set_hit_rects', { label: win.label, rects })
-      .catch((e) => { console.warn('lab_set_hit_rects failed; waiting for the next layout change', e); })
-      .finally(() => {
-        sending = false;
-        if (dirty && !gone) { dirty = false; measure(); }
-      });
-  };
+  /** Measure now; the reporter sends only when the screen rectangles differ. */
+  const measure = (): void => { if (!gone) reporter?.set(cssRects()); };
 
-  /** Measure now and send when the screen rectangles differ from the last attempt. */
-  const measure = (): void => {
-    if (gone || !win || !originKnown) return;
-    const dpr = window.devicePixelRatio || 1;
-    const rects: HitRect[] = cssRects().map((q) => ({
-      x: origin.x + Math.round(q.x * dpr), y: origin.y + Math.round(q.y * dpr), w: Math.round(q.w * dpr), h: Math.round(q.h * dpr),
-    }));
-    // Compare with the last attempt, not the last success: a failed send is not retried until the layout changes.
-    if (tried && !rectsChanged(tried, rects)) return;
-    report(rects);
-  };
+  const ro = new ResizeObserver(() => measure());
+  const watchChildren = (slot: HTMLElement): void => { Array.from(slot.children).forEach((el) => ro.observe(el)); };
+  // A widget that adds elements later changes its visible extent without resizing anything we watch yet.
+  const mo = new MutationObserver((records) => {
+    records.forEach((rec) => rec.addedNodes.forEach((n) => { if (n instanceof Element) ro.observe(n); }));
+    measure();
+  });
 
-  /** The reported rectangles depend on the origin and the pixel ratio: forget what was tried and measure again. */
-  const invalidate = (): void => { tried = null; measure(); };
+  WIDGETS.forEach((make, i) => {
+    const slot = document.createElement('div');
+    slot.style.cssText = `position:absolute;width:${SLOT_W}px;height:${SLOT_H}px`;
+    root.append(slot);
+    slots.push(slot);
+    force.push(true); // everything draws once
+    scenes.push(make(slot, { requestFrames() { force[i] = true; ctx.requestFrames(); measure(); } }));
+    ro.observe(slot);
+    watchChildren(slot);
+    mo.observe(slot, { childList: true });
+  });
+  ro.observe(root);
 
   // The window may still be resized when the scene starts (placed after load), so lay out again on resize.
   const layout = (): void => {
@@ -96,13 +70,9 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
   layout();
   window.addEventListener('resize', layout);
 
-  const ro = new ResizeObserver(() => measure());
-  ro.observe(root);
-  slots.forEach((slot) => { ro.observe(slot); Array.from(slot.children).forEach((el) => ro.observe(el)); });
-
   // A pixel ratio change (moving to another screen, zoom) shifts the physical rectangles.
   let dprQuery: MediaQueryList | null = null;
-  const onDpr = (): void => { watchDpr(); invalidate(); };
+  const onDpr = (): void => { watchDpr(); reporter?.dprChanged(); };
   const watchDpr = (): void => {
     dprQuery?.removeEventListener('change', onDpr);
     dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
@@ -112,38 +82,32 @@ export const widgetBoardScene: SceneFactory = (root, ctx) => {
 
   let timers: number[] = [];
   let unlisten: (() => void) | undefined;
-  const refreshOrigin = async (): Promise<void> => {
-    if (!win) return;
-    const pos = await win.outerPosition();
-    if (gone) return;
-    const moved = !originKnown || pos.x !== origin.x || pos.y !== origin.y;
-    origin = { x: pos.x, y: pos.y };
-    originKnown = true;
-    if (moved) invalidate();
-  };
-  if (win) {
+  if (reporter) {
     // The window is placed and attached right after it loads: read its position again a few times and on moves.
-    const safe = (): void => { void refreshOrigin().catch(() => {}); };
+    const safe = (): void => { void reporter.refreshOrigin().then(measure).catch(() => {}); };
     timers = [0, 300, 1500].map((ms) => window.setTimeout(safe, ms));
-    void win.onMoved(() => safe()).then((u) => { if (gone) u(); else unlisten = u; });
+    void getCurrentWindow().onMoved(() => safe()).then((u) => { if (gone) u(); else unlisten = u; });
   }
 
   return {
     wantsFrames: () => scenes.some((s) => s.wantsFrames()),
     frame(dt, now) {
+      let redrew = false; // a widget redrawn on request may have moved or gained elements
       scenes.forEach((s, i) => {
-        if (force[i] || s.wantsFrames()) { force[i] = false; s.frame(dt, now); }
+        if (force[i]) { redrew = true; force[i] = false; s.frame(dt, now); }
+        else if (s.wantsFrames()) s.frame(dt, now);
       });
+      if (redrew) measure();
     },
     destroy() {
       gone = true;
       window.removeEventListener('resize', layout);
       ro.disconnect();
+      mo.disconnect();
       dprQuery?.removeEventListener('change', onDpr);
       timers.forEach((t) => window.clearTimeout(t));
       unlisten?.();
-      // Clear the Rust-side rectangles, so the window stops taking clicks over a widget that is gone.
-      if (win) void invoke('lab_set_hit_rects', { label: win.label, rects: [] }).catch(() => {});
+      reporter?.dispose(); // clears the Rust-side rectangles
       scenes.forEach((s) => s.destroy());
       slots.forEach((s) => s.remove());
     },
