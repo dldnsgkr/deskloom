@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { createVisibilityGate } from './visibility';
 import { createFpsCap } from './fps-cap';
 import { createFrameLoop } from '../core/frame-loop';
+import { onWindow } from './pointer';
 import { parseLayerHash } from '../lab/hash';
 import '../lab/scenes/index';
 import { sceneFactories, type Scene, type DesktopPointer } from '../lab/scenes/types';
@@ -145,7 +146,14 @@ if (parsed) {
       syncRunning();
       if (!visible) loop.stop(); else tryStart();
     });
-    void listen<DesktopPointer>('desktop-pointer', ({ payload }) => scene.pointer?.(payload, toLocal(payload)));
+    // Only a scene that reacts to the pointer listens: every page with a listener runs each event. The
+    // listener names this window, so Rust's filter (backgrounds only) applies to it.
+    if (scene.pointer) {
+      void win.listen<DesktopPointer>('desktop-pointer', ({ payload }) => {
+        const local = toLocal(payload);
+        if (onWindow(local, innerWidth, innerHeight)) scene.pointer?.(payload, local);
+      });
+    }
   } else {
     // Dev browser: synthesize pointer input from DOM events.
     let down = false;
