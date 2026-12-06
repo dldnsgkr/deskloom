@@ -27,6 +27,12 @@ impl MoveThrottle {
     }
 }
 
+/// The background reacts to the pointer only where nothing but below-normal layers lie under it and
+/// no widget or character region does either.
+pub fn over_desktop(under_layer_below_normal: bool, over_hit_rect: bool) -> bool {
+    under_layer_below_normal && !over_hit_rect
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
@@ -48,6 +54,12 @@ pub fn stop() {}
 mod tests {
     use super::*;
 
+    #[test] fn widgets_shield_the_background() {
+        assert!(over_desktop(true, false));
+        assert!(!over_desktop(true, true));
+        assert!(!over_desktop(false, false));
+        assert!(!over_desktop(false, true));
+    }
     #[test] fn serializes_with_camel_case_fields() {
         let p = DesktopPointer { x: 1.5, y: 2.0, down: true, over_desktop: false };
         assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"x":1.5,"y":2.0,"down":true,"overDesktop":false}"#);

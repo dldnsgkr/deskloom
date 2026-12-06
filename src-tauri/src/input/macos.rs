@@ -1,19 +1,20 @@
-//! macOS desktop pointer: a global and a local NSEvent monitor for mouse events.
+//! macOS desktop pointer: a global and a local NSEvent monitor for mouse events, plus a main-thread
+//! poll for the one state where neither sees moves: our app is active but has no key window.
 //! Global monitors only see events that go to other apps; while our app is the active app the events
 //! go to its own key window instead, which the local monitor sees (tao sets acceptsMouseMovedEvents on
 //! every window it creates). Mouse-only global monitors need no permission.
 
-use super::{DesktopPointer, MoveThrottle, EVENT};
+use super::{over_desktop, DesktopPointer, MoveThrottle, EVENT};
 use crate::screens::{self, Placed};
 use crate::{diag, main_thread};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSWindow};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType, NSWindow};
 use objc2_core_foundation::{CFArray, CFString};
 use objc2_core_graphics::{kCGWindowLayer, CGWindowListCopyWindowInfo, CGWindowListOption};
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSString, NSTimer};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -28,6 +29,19 @@ thread_local! {
     // Main thread only.
     static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static LOCAL_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    // The state the monitors share; present exactly while they are installed (a background is open).
+    static STATE: RefCell<Option<Rc<PointerState>>> = const { RefCell::new(None) };
+    // The poll timer; present only while `should_poll` holds.
+    static POLL: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+}
+
+/// At most 60 reads per second.
+const POLL_INTERVAL: f64 = 1.0 / 60.0;
+
+/// The poll runs only while a background listens, our app is active and no window is key: then AppKit
+/// delivers mouse moves to neither monitor. In every other state the monitors cover it for free.
+pub(crate) fn should_poll(bg_open: bool, active: bool, has_key: bool) -> bool {
+    bg_open && active && !has_key
 }
 
 /// `x = mon.x + (pt.x − screen.minX) × scale`, `y = mon.y + (screen.maxY − pt.y) × scale`, using the
@@ -84,13 +98,15 @@ struct PointerState {
     throttle: RefCell<MoveThrottle>,
     // Window under the cursor and whether it sits below normal windows; looked up again only when it changes.
     hit_window: Cell<isize>,
-    over_desktop: Cell<bool>,
+    under_below_normal: Cell<bool>,
+    // Last location the poll read (points), so an unchanged cursor sends nothing.
+    last_poll: Cell<Option<(f64, f64)>>,
     logged: Cell<u8>,
 }
 
 impl PointerState {
     fn new(app: AppHandle) -> Self {
-        Self { app, throttle: RefCell::new(MoveThrottle::default()), hit_window: Cell::new(-1), over_desktop: Cell::new(false), logged: Cell::new(0) }
+        Self { app, throttle: RefCell::new(MoveThrottle::default()), hit_window: Cell::new(-1), under_below_normal: Cell::new(false), last_poll: Cell::new(None), logged: Cell::new(0) }
     }
 
     /// `source` is "global" (events for other apps) or "local" (events for our own windows), for the diag line.
@@ -98,20 +114,31 @@ impl PointerState {
         let ty = ev.r#type();
         let is_move = ty == NSEventType::MouseMoved || ty == NSEventType::LeftMouseDragged;
         if is_move && !self.throttle.borrow_mut().accept_move(Instant::now()) { return; }
-        let Some(mtm) = MainThreadMarker::new() else { return };
+        let down = ty == NSEventType::LeftMouseDown || ty == NSEventType::LeftMouseDragged;
+        self.send(NSEvent::mouseLocation(), down, source);
+    }
+
+    /// One poll read: sends only when the location changed since the last read.
+    fn on_poll(&self) {
         let pt = NSEvent::mouseLocation();
+        if self.last_poll.get() == Some((pt.x, pt.y)) { return; }
+        self.last_poll.set(Some((pt.x, pt.y)));
+        let down = NSEvent::pressedMouseButtons() & 1 != 0;
+        self.send(pt, down, "poll");
+    }
+
+    fn send(&self, pt: NSPoint, down: bool, source: &str) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
         let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(pt, 0, mtm);
         if number != self.hit_window.get() {
             self.hit_window.set(number);
             // 0: nothing at all under the cursor, which is the bare desktop.
-            self.over_desktop.set(number == 0 || window_layer(number).is_some_and(|layer| layer < 0));
+            self.under_below_normal.set(number == 0 || window_layer(number).is_some_and(|layer| layer < 0));
         }
         let (x, y) = to_physical(pt);
-        let p = DesktopPointer {
-            x, y,
-            down: ty == NSEventType::LeftMouseDown || ty == NSEventType::LeftMouseDragged,
-            over_desktop: self.over_desktop.get(),
-        };
+        // Same rounding as the click-through thread, so both agree on which region the cursor is in.
+        let over_hit_rect = crate::clickthrough::over_any(x.round() as i32, y.round() as i32);
+        let p = DesktopPointer { x, y, down, over_desktop: over_desktop(self.under_below_normal.get(), over_hit_rect) };
         if self.logged.get() < 5 {
             self.logged.set(self.logged.get() + 1);
             diag::log(format!("desktop-pointer[{source}] {p:?} (pt {:.1},{:.1} window {number})", pt.x, pt.y));
@@ -137,6 +164,39 @@ fn local_handler(state: Rc<PointerState>) -> RcBlock<dyn Fn(NonNull<NSEvent>) ->
     })
 }
 
+/// Starts or stops the poll timer to match `should_poll`. Main thread only; idempotent and cheap (three
+/// flag reads), so the visibility watcher's 500 ms tick calls it instead of a timer of our own, and no
+/// timer exists while the poll is off.
+pub(crate) fn sync_poll() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let bg_open = STATE.with(|c| c.borrow().is_some());
+    let want = should_poll(bg_open, app.isActive(), app.keyWindow().is_some());
+    let running = POLL.with(|p| p.borrow().is_some());
+    if want == running { return; }
+    if !want {
+        if let Some(t) = POLL.with(|p| p.borrow_mut().take()) { t.invalidate(); }
+        diag::log("desktop pointer: poll stopped");
+        return;
+    }
+    let block = RcBlock::new(|_: NonNull<NSTimer>| {
+        // Re-checked on every fire, so the poll ends itself the moment a window turns key or the app
+        // deactivates, without waiting for the next watcher tick.
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        let state = STATE.with(|c| c.borrow().clone());
+        match state {
+            Some(s) if should_poll(true, app.isActive(), app.keyWindow().is_some()) => s.on_poll(),
+            _ => sync_poll(),
+        }
+    });
+    // SAFETY: the block only touches main-thread state, and the timer fires on the main run loop.
+    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(POLL_INTERVAL, true, &block) };
+    POLL.with(|p| *p.borrow_mut() = Some(timer));
+    if let Some(s) = STATE.with(|c| c.borrow().clone()) { s.last_poll.set(None); }
+    diag::log("desktop pointer: poll started (app active, no key window)");
+}
+
 /// Starts sending `desktop-pointer`. Idempotent.
 pub fn start(app: &AppHandle) -> Result<(), String> {
     *APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
@@ -146,6 +206,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         screens::watch(mtm);
         if MONITOR.with(|m| m.borrow().is_some()) { return Ok(()); }
         let state = Rc::new(PointerState::new(app2));
+        STATE.with(|c| *c.borrow_mut() = Some(state.clone()));
         // LeftMouseUp too, so `down` goes back to false on release without waiting for the next move.
         let mask = NSEventMask::MouseMoved | NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
         let global = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_handler(state.clone()))
@@ -153,6 +214,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         // SAFETY: the handler returns the event it was given, which is a valid pointer.
         let local = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_handler(state)) };
         let Some(local) = local else {
+            STATE.with(|c| *c.borrow_mut() = None);
             // SAFETY: the token came from addGlobalMonitorForEvents and is removed once.
             unsafe { NSEvent::removeMonitor(&global) };
             return Err("addLocalMonitorForEvents returned nil".to_string());
@@ -160,6 +222,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         MONITOR.with(|m| *m.borrow_mut() = Some(global));
         LOCAL_MONITOR.with(|m| *m.borrow_mut() = Some(local));
         diag::log("desktop pointer: global and local mouse monitors installed");
+        sync_poll();
         Ok(())
     })?
 }
@@ -168,6 +231,8 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
 pub fn stop() {
     let Some(app) = APP.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
     let _ = app.run_on_main_thread(|| {
+        STATE.with(|c| *c.borrow_mut() = None);
+        sync_poll();
         MONITOR.with(|m| {
             if let Some(token) = m.borrow_mut().take() {
                 // SAFETY: the token came from addGlobalMonitorForEvents and is removed once.
@@ -187,6 +252,13 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test] fn polls_only_when_a_background_is_open_the_app_is_active_and_no_window_is_key() {
+        assert!(should_poll(true, true, false));
+        assert!(!should_poll(false, true, false), "no background");
+        assert!(!should_poll(true, false, false), "another app is active: the global monitor works");
+        assert!(!should_poll(true, true, true), "a key window: the local monitor works");
+    }
 
     // Primary 1440x900 @2x at the origin; a 1920x1080 @1x screen to its right, bottoms aligned.
     fn placed(screens: &[(f64, f64, f64, f64, f64)]) -> Vec<Placed> {

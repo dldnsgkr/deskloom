@@ -234,7 +234,11 @@ fn ensure_ticking(app: &AppHandle) {
                 continue;
             }
             let a = app.clone();
-            let _ = app.run_on_main_thread(move || evaluate(&a, None, true));
+            let _ = app.run_on_main_thread(move || {
+                evaluate(&a, None, true);
+                // The pointer poll's start condition is re-checked on this tick; nothing else polls for it.
+                crate::input::macos::sync_poll();
+            });
         }
     });
 }

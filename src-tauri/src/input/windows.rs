@@ -7,7 +7,7 @@
 //! Raw Input registration is per process and per device type: this replaces the registration tao
 //! makes at startup for its device events (unused by the app), and `stop()` removes it.
 
-use super::{DesktopPointer, MoveThrottle, EVENT};
+use super::{over_desktop, DesktopPointer, MoveThrottle, EVENT};
 use crate::diag;
 use crate::layers::windows::{class_name, hwnd, is_background, is_ours, raw};
 use ::windows::core::w;
@@ -64,7 +64,7 @@ fn verdict(path: impl IntoIterator<Item = Hit>) -> bool {
 }
 
 /// Walks from the window under the cursor up to the desktop window.
-fn over_desktop(hit: HWND) -> bool {
+fn under_below_normal(hit: HWND) -> bool {
     // SAFETY: plain queries.
     let desktop = unsafe { GetDesktopWindow() };
     let mut path = Vec::new();
@@ -87,7 +87,7 @@ fn over_desktop(hit: HWND) -> bool {
 }
 
 /// Lives on the input thread only.
-struct Ctx { app: AppHandle, throttle: MoveThrottle, down: bool, last_hit: isize, over: bool, logged: u8 }
+struct Ctx { app: AppHandle, throttle: MoveThrottle, down: bool, last_hit: isize, under: bool, logged: u8 }
 
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
@@ -105,9 +105,9 @@ impl Ctx {
         let hit = unsafe { WindowFromPoint(pt) };
         if raw(hit) != self.last_hit {
             self.last_hit = raw(hit);
-            self.over = over_desktop(hit);
+            self.under = under_below_normal(hit);
         }
-        let p = DesktopPointer { x: pt.x as f64, y: pt.y as f64, down: self.down, over_desktop: self.over };
+        let p = DesktopPointer { x: pt.x as f64, y: pt.y as f64, down: self.down, over_desktop: over_desktop(self.under, crate::clickthrough::over_any(pt.x, pt.y)) };
         if self.logged < 5 {
             self.logged += 1;
             diag::log(format!("desktop-pointer {p:?} (window under cursor {:#x} {})", raw(hit), class_name(hit)));
@@ -173,7 +173,7 @@ fn pump(app: AppHandle, ready: mpsc::Sender<Result<isize, String>>) {
             let _ = ready.send(Err(format!("RegisterRawInputDevices: {e}")));
             return;
         }
-        CTX.with(|c| *c.borrow_mut() = Some(Ctx { app, throttle: MoveThrottle::default(), down: false, last_hit: -1, over: false, logged: 0 }));
+        CTX.with(|c| *c.borrow_mut() = Some(Ctx { app, throttle: MoveThrottle::default(), down: false, last_hit: -1, under: false, logged: 0 }));
         let _ = ready.send(Ok(raw(h)));
         let mut msg = MSG::default();
         // GetMessageW returns -1 on error, 0 on WM_QUIT.

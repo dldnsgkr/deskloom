@@ -23,6 +23,17 @@ fn rects_of(label: &str) -> Vec<Rect> {
     RECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(label)).cloned().unwrap_or_default()
 }
 
+/// True when (px, py), in physical screen px, is inside any region of `m` (all windows).
+fn over_in(m: &HashMap<String, Vec<Rect>>, px: i32, py: i32) -> bool {
+    m.values().any(|rects| hit_any(px, py, rects))
+}
+
+/// True when the point is inside a click region of any window (a widget or the character). Same space as
+/// the polling thread's cursor and the regions themselves: physical px, global (Tauri's monitor space).
+pub fn over_any(px: i32, py: i32) -> bool {
+    RECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| over_in(m, px, py))
+}
+
 /// Remembers whether the window currently ignores the mouse and says when that has to change.
 #[derive(Debug, PartialEq)]
 pub struct IgnoreState { ignoring: Option<bool> }
@@ -140,6 +151,25 @@ pub fn start(window: WebviewWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test] fn over_any_is_start_inclusive_end_exclusive_across_windows() {
+        let mut m: HashMap<String, Vec<Rect>> = HashMap::new();
+        m.insert("a".into(), vec![Rect { x: 100, y: 100, w: 10, h: 10 }]);
+        m.insert("b".into(), vec![Rect { x: -50, y: 0, w: 20, h: 20 }]);
+        assert!(over_in(&m, 100, 100));
+        assert!(over_in(&m, 109, 109));
+        assert!(!over_in(&m, 110, 105), "the end edge is outside");
+        assert!(!over_in(&m, 105, 110));
+        assert!(over_in(&m, -40, 5), "a region of another window on a left monitor");
+        assert!(!over_in(&m, 0, 0));
+    }
+    #[test] fn over_any_reads_the_registered_regions_and_forgets_cleared_ones() {
+        set_rects("t-over", vec![Rect { x: 70000, y: 70000, w: 10, h: 10 }]);
+        assert!(over_any(70005, 70005));
+        assert!(!over_any(70010, 70005));
+        set_rects("t-over", vec![]);
+        assert!(!over_any(70005, 70005));
+    }
 
     #[test] fn first_answer_is_always_reported() {
         assert_eq!(IgnoreState::new().update(false), Some(true));
