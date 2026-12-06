@@ -1,5 +1,6 @@
 import { sceneFactories } from './types';
 import { rainWindowScene } from './rain-window';
+import { rainGlScene } from '../../scenes/rain';
 import { weatherScene } from './weather';
 import { hourglassScene } from './hourglass';
 import { calendarScene } from './calendar';
@@ -10,6 +11,7 @@ import { stillScene } from './still';
 import { glassTestScene } from './glass-test';
 
 sceneFactories['rain-window'] = rainWindowScene;
+sceneFactories['rain-gl'] = rainGlScene;
 sceneFactories.weather = weatherScene;
 sceneFactories.hourglass = hourglassScene;
 sceneFactories.calendar = calendarScene;

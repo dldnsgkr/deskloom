@@ -1,4 +1,4 @@
-export const SCENES = ['rain-window', 'hourglass', 'weather', 'calendar', 'note', 'walker',
+export const SCENES = ['rain-window', 'rain-gl', 'hourglass', 'weather', 'calendar', 'note', 'walker',
   'widgets-all', 'still', 'glass-test'] as const;
 export type SceneName = typeof SCENES[number];
 

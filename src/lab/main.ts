@@ -6,6 +6,7 @@ type Kind = 'background' | 'widget' | 'character';
 const app = document.querySelector<HTMLElement>('#app')!;
 let fps: 0 | 30 | 60 = 60;
 let host: 'bottom' | 'desktop-child' = 'bottom';
+let bgScene: 'rain-gl' | 'rain-window' = 'rain-gl';
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = '', parent?: HTMLElement): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);
@@ -34,13 +35,18 @@ function button(parent: HTMLElement, label: string, onClick: () => Promise<unkno
   return b;
 }
 const open = (kind: Kind, widgets: 'per-window' | 'one-window' = 'per-window') =>
-  invoke<string[]>('lab_open', { spec: { kind, widgets, winWidgetHost: host, fps } })
+  invoke<string[]>('lab_open', { spec: { kind, widgets, winWidgetHost: host, fps, bgScene } })
     .then((names) => setStatus(`열린 창: ${names.join(', ')}`));
 const close = (prefix: string) => invoke('lab_close', { prefix }).then(() => forget((label) => label.startsWith(prefix)));
 
 const bg = section('배경 층');
 button(bg, '열기', () => open('background'));
 button(bg, '닫기', () => close('bg-'));
+const bgRow = el('div', '', bg);
+el('span', '배경 그리는 방식 ', bgRow);
+const bgSel = el('select', '', bgRow);
+for (const [label, v] of [['WebGL', 'rain-gl'], ['캔버스 2D', 'rain-window']] as const) el('option', label, bgSel).value = v;
+bgSel.addEventListener('change', () => { bgScene = bgSel.value as typeof bgScene; });
 
 const wd = section('위젯 층');
 button(wd, '창 4개로 열기', () => open('widget', 'per-window'));

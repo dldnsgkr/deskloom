@@ -9,9 +9,19 @@ use tauri::{PhysicalPosition, PhysicalSize};
 #[serde(rename_all = "kebab-case")]
 pub enum WidgetLayout { #[default] PerWindow, OneWindow }
 
+/// `bg_scene`: which page draws the background, `rain-gl` (WebGL, the default) or `rain-window` (canvas 2D).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LabSpec { pub kind: LayerKind, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost, pub fps: u8 }
+pub struct LabSpec { pub kind: LayerKind, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost, pub fps: u8, pub bg_scene: Option<String> }
+
+/// The background scene for a requested name; anything unknown falls back to the WebGL one.
+fn background_scene(requested: Option<&str>) -> &'static str {
+    match requested {
+        None | Some("rain-gl") => "rain-gl",
+        Some("rain-window") => "rain-window",
+        Some(other) => { diag::log(format!("unknown background scene {other:?}; using rain-gl")); "rain-gl" }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub struct LabPreset { pub fps: u8, pub widgets: WidgetLayout, pub win_widget_host: WinWidgetHost }
@@ -223,9 +233,10 @@ async fn do_open(app: &AppHandle, spec: &LabSpec) -> Result<Vec<String>, String>
                 diag::log("available_monitors() returned none; using the primary monitor only");
                 monitors.push(primary.clone());
             }
+            let scene = background_scene(spec.bg_scene.as_deref());
             for (i, m) in monitors.iter().enumerate() {
                 let label = format!("bg-{i}");
-                open_layer(app, &label, "rain-window", spec.fps, monitor_rect(m), spec.kind, &opts)?;
+                open_layer(app, &label, scene, spec.fps, monitor_rect(m), spec.kind, &opts)?;
                 made.push(label);
             }
             if let Err(e) = input::start(app) { diag::log(format!("desktop pointer start failed: {e}")); }
@@ -343,7 +354,7 @@ pub fn lab_set_hit_rects(_app: AppHandle, label: String, rects: Vec<crate::geome
 
 pub async fn open_preset(app: AppHandle, p: LabPreset) {
     for kind in [LayerKind::Background, LayerKind::Widget, LayerKind::Character] {
-        let spec = LabSpec { kind, widgets: p.widgets, win_widget_host: p.win_widget_host, fps: p.fps };
+        let spec = LabSpec { kind, widgets: p.widgets, win_widget_host: p.win_widget_host, fps: p.fps, bg_scene: None };
         if let Err(e) = do_open(&app, &spec).await { diag::log(format!("preset open failed: {e}")); }
     }
 }
@@ -358,6 +369,12 @@ mod tests {
         assert_eq!(mockup_panel("mockup-c"), Some("c"));
         assert_eq!(mockup_panel("mockup-d"), None);
         assert_eq!(mockup_panel("glass"), None);
+    }
+    #[test] fn background_scene_defaults_to_webgl() {
+        assert_eq!(background_scene(None), "rain-gl", "the preset sends no scene");
+        assert_eq!(background_scene(Some("rain-gl")), "rain-gl");
+        assert_eq!(background_scene(Some("rain-window")), "rain-window");
+        assert_eq!(background_scene(Some("hourglass")), "rain-gl", "only background scenes");
     }
     #[test] fn no_preset_means_no_auto_open() {
         assert_eq!(parse_lab_args(&args(&["app"])), None);
