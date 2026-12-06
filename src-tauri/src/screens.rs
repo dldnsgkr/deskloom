@@ -263,19 +263,25 @@ mod tests {
         let n2 = n.clone();
         (Debounce::new(Duration::from_millis(delay_ms), move || { n2.fetch_add(1, Ordering::SeqCst); }), n)
     }
+    /// Polls until the counter reaches `want` (or 5 s pass), so a slow runner does not fail on a fixed sleep.
+    fn wait_for(n: &AtomicUsize, want: usize) {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while n.load(Ordering::SeqCst) < want && std::time::Instant::now() < end { std::thread::sleep(Duration::from_millis(5)); }
+    }
     #[test] fn a_burst_calls_back_once_after_it_settles() {
-        let (d, n) = counted(60);
+        let (d, n) = counted(500);
         for _ in 0..5 { d.trigger(); std::thread::sleep(Duration::from_millis(10)); }
         assert_eq!(n.load(Ordering::SeqCst), 0, "still inside the delay");
-        std::thread::sleep(Duration::from_millis(150));
+        wait_for(&n, 1);
+        std::thread::sleep(Duration::from_millis(50));
         assert_eq!(n.load(Ordering::SeqCst), 1);
     }
     #[test] fn separate_changes_call_back_separately() {
         let (d, n) = counted(30);
         d.trigger();
-        std::thread::sleep(Duration::from_millis(100));
+        wait_for(&n, 1);
         d.trigger();
-        std::thread::sleep(Duration::from_millis(100));
+        wait_for(&n, 2);
         assert_eq!(n.load(Ordering::SeqCst), 2);
     }
 }
