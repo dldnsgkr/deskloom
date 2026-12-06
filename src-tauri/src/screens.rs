@@ -1,28 +1,28 @@
 //! The app's own screen list and a debounced "screens changed" notification.
 //! On macOS the list comes from NSScreen, because Tauri's `available_monitors()` is sometimes empty
 //! (seen at startup on the dev Mac). Elsewhere it is built from Tauri's monitors.
-// `on_change` and the frame fields have no caller yet (the stage and visibility tasks use them).
-#![allow(dead_code)]
-
 use crate::geometry::Rect;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::AppHandle;
 
 /// One display. `frame` and `work` are physical px in the space Tauri uses for monitor positions
 /// (origin at the primary screen's top-left, y down). `work` leaves out the menu bar, Dock and taskbar.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // `id` and `primary` are read by the stage and visibility tasks
 pub struct Screen { pub id: u32, pub frame: Rect, pub work: Rect, pub scale: f64, pub primary: bool }
 
 /// One NSScreen in Cocoa space: points, origin at the primary screen's bottom-left, y up.
 /// Rects are (x, y, width, height).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct NsScreen { pub id: u32, pub frame: (f64, f64, f64, f64), pub visible: (f64, f64, f64, f64), pub scale: f64 }
 
 /// `screens[0]` is the primary screen (the one with the menu bar). A rect's top-left in physical px is
 /// its top-left in points relative to the primary's top-left, times the screen's scale (the formula tao
 /// uses for `Monitor::position()`); its size is the size in points times the scale.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn from_ns(screens: &[NsScreen]) -> Vec<Screen> {
     let Some(first) = screens.first() else { return Vec::new() };
     let primary_top = first.frame.1 + first.frame.3;
@@ -39,8 +39,10 @@ pub(crate) fn from_ns(screens: &[NsScreen]) -> Vec<Screen> {
 
 /// Calls `f` once, `delay` after the last `trigger`; a trigger inside the delay restarts the wait.
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Debounce { generation: Arc<AtomicU64>, delay: Duration, f: Arc<dyn Fn() + Send + Sync> }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Debounce {
     pub(crate) fn new(delay: Duration, f: impl Fn() + Send + Sync + 'static) -> Self {
         Self { generation: Arc::new(AtomicU64::new(0)), delay, f: Arc::new(f) }
@@ -56,7 +58,16 @@ impl Debounce {
 }
 
 /// A screen change must stay quiet this long before `on_change` calls back.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SETTLE: Duration = Duration::from_millis(500);
+
+/// Everything registered with `on_change`; one observer (or poller) serves them all.
+static CALLBACKS: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(Vec::new());
+
+fn notify() {
+    let callbacks: Vec<_> = CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in callbacks { f(); }
+}
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -70,10 +81,28 @@ mod mac {
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber, NSString};
     use std::cell::RefCell;
     use std::ptr::NonNull;
+    use std::sync::{OnceLock, RwLock};
+
+    /// An NSScreen with where it lands in physical px.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct Placed { pub ns: NsScreen, pub screen: Screen }
+
+    pub(crate) fn place(ns: &[NsScreen]) -> Vec<Placed> {
+        from_ns(ns).into_iter().zip(ns).map(|(screen, ns)| Placed { ns: *ns, screen }).collect()
+    }
+
+    /// Read from any thread on every pointer event; written on the main thread when the screens change.
+    static CACHE: RwLock<Vec<Placed>> = RwLock::new(Vec::new());
+    static DEBOUNCE: OnceLock<Debounce> = OnceLock::new();
 
     thread_local! {
-        // Main thread only; keeps the observers registered.
-        static OBSERVERS: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(Vec::new()) };
+        // Main thread only; keeps the one observer registered.
+        static OBSERVER: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` on the cached screens (empty until `watch` has run).
+    pub(crate) fn with_cache<R>(f: impl FnOnce(&[Placed]) -> R) -> R {
+        f(&CACHE.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Every NSScreen, primary first. Main thread only.
@@ -94,6 +123,35 @@ mod mac {
         }).collect()
     }
 
+    fn refresh(mtm: MainThreadMarker) {
+        let placed = place(&ns_screens(mtm));
+        diag::log(format!("screens: {}", placed.iter().map(|p| format!(
+            "[pt x={} y={} w={} h={} scale={} -> px x={} y={}]",
+            p.ns.frame.0, p.ns.frame.1, p.ns.frame.2, p.ns.frame.3, p.ns.scale, p.screen.frame.x, p.screen.frame.y)).collect::<Vec<_>>().join(" ")));
+        *CACHE.write().unwrap_or_else(|e| e.into_inner()) = placed;
+    }
+
+    /// Fills the cache and keeps it current with one screen-change observer. Idempotent; main thread only.
+    /// The cache refreshes at once on each notification; only the `on_change` callbacks wait for 500 ms of quiet.
+    pub(crate) fn watch(mtm: MainThreadMarker) {
+        OBSERVER.with(|o| {
+            if o.borrow().is_some() { return; }
+            let debounce = DEBOUNCE.get_or_init(|| Debounce::new(SETTLE, notify)).clone();
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                // Posted on the main thread.
+                if let Some(mtm) = MainThreadMarker::new() { refresh(mtm); }
+                debounce.trigger();
+            });
+            // SAFETY: valid name, no object filter, delivered on the posting (main) thread.
+            let token = unsafe {
+                NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                    Some(NSApplicationDidChangeScreenParametersNotification), None, None, &block)
+            };
+            *o.borrow_mut() = Some(token);
+        });
+        refresh(mtm);
+    }
+
     pub(super) fn list(app: &AppHandle) -> Vec<Screen> {
         match main_thread::run_sync(app, || MainThreadMarker::new().map(ns_screens).unwrap_or_default()) {
             Ok(ns) => from_ns(&ns),
@@ -101,23 +159,17 @@ mod mac {
         }
     }
 
-    pub(super) fn on_change(app: &AppHandle, f: Arc<dyn Fn() + Send + Sync>) {
-        let debounce = Debounce::new(SETTLE, move || f());
-        let result = main_thread::run_sync(app, move || {
-            let block = RcBlock::new(move |_: NonNull<NSNotification>| debounce.trigger());
-            // SAFETY: valid name, no object filter; the block only starts a thread, so the queue does not matter.
-            let token = unsafe {
-                NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-                    Some(NSApplicationDidChangeScreenParametersNotification), None, None, &block)
-            };
-            OBSERVERS.with(|o| o.borrow_mut().push(token));
-        });
-        if let Err(e) = result { diag::log(format!("screens: on_change not installed: {e}")); }
+    pub(super) fn install(app: &AppHandle) {
+        if let Err(e) = main_thread::run_sync(app, || { if let Some(mtm) = MainThreadMarker::new() { watch(mtm); } }) {
+            diag::log(format!("screens: observer not installed: {e}"));
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::ns_screens;
+pub(crate) use mac::{watch, with_cache, Placed};
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use mac::place;
 
 #[cfg(not(target_os = "macos"))]
 fn from_monitors(app: &AppHandle) -> Vec<Screen> {
@@ -159,20 +211,26 @@ pub fn list(app: &AppHandle) -> Vec<Screen> {
 }
 
 /// Calls `f` once after the screen layout changed and stayed unchanged for 500 ms.
+/// May be called any number of times; all callbacks share one observer.
+#[allow(dead_code)] // the stage and visibility tasks register callbacks
 pub fn on_change(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
+    CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(f));
     #[cfg(target_os = "macos")]
-    mac::on_change(app, Arc::new(f));
+    mac::install(app);
     #[cfg(not(target_os = "macos"))]
     {
-        // No OS notification here yet (Windows gets one in a later task): compare the list every 30 s.
+        static POLLER: std::sync::Once = std::sync::Once::new();
         let app = app.clone();
-        std::thread::spawn(move || {
-            let mut last = list(&app);
-            loop {
-                std::thread::sleep(Duration::from_secs(30));
-                let now = list(&app);
-                if now != last { last = now; f(); }
-            }
+        // No OS notification here yet (Windows gets one in a later task): compare the list every 30 s.
+        POLLER.call_once(move || {
+            std::thread::spawn(move || {
+                let mut last = list(&app);
+                loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    let now = list(&app);
+                    if now != last { last = now; notify(); }
+                }
+            });
         });
     }
 }

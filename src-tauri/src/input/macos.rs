@@ -4,29 +4,23 @@
 //! every window it creates). Mouse-only global monitors need no permission.
 
 use super::{DesktopPointer, MoveThrottle, EVENT};
+use crate::screens::{self, Placed};
 use crate::{diag, main_thread};
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventType, NSWindow};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSWindow};
 use objc2_core_foundation::{CFArray, CFString};
 use objc2_core_graphics::{kCGWindowLayer, CGWindowListCopyWindowInfo, CGWindowListOption};
-use objc2_foundation::{NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSString};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::{Mutex, RwLock};
+use std::sync::Mutex;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 
-/// One NSScreen: its frame in points (Cocoa space: origin at the primary screen's bottom-left, y up)
-/// and where its top-left corner sits in physical px.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ScreenMap { min_x: f64, min_y: f64, max_x: f64, max_y: f64, origin_x: f64, origin_y: f64, scale: f64 }
-
-/// Filled from the screen list in `screens` on the main thread (at start and on screen changes); `to_physical` only reads this, from any thread.
-static SCREENS: RwLock<Vec<ScreenMap>> = RwLock::new(Vec::new());
 /// Kept so `stop()` (which takes no handle) can reach the main thread.
 static APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 
@@ -34,80 +28,41 @@ thread_local! {
     // Main thread only.
     static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static LOCAL_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
-    static SCREEN_OBSERVER: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(None) };
-}
-
-/// `screens` are (x, y, width, height, backing scale) of each NSScreen frame, primary screen first.
-/// A screen's top-left in physical px is its CGDisplayBounds origin (top-left space, points) times
-/// its scale — the same formula tao uses for `Monitor::position()`. Computed from NSScreen directly
-/// because `available_monitors()` can come back empty (seen on the dev Mac).
-fn map_screens(screens: &[(f64, f64, f64, f64, f64)]) -> Vec<ScreenMap> {
-    let Some(&(_, py, _, ph, _)) = screens.first() else { return Vec::new() };
-    let primary_top = py + ph;
-    screens.iter().map(|&(x, y, w, h, scale)| ScreenMap {
-        min_x: x, min_y: y, max_x: x + w, max_y: y + h,
-        origin_x: (x * scale).round(),
-        origin_y: ((primary_top - (y + h)) * scale).round(),
-        scale,
-    }).collect()
 }
 
 /// `x = mon.x + (pt.x − screen.minX) × scale`, `y = mon.y + (screen.maxY − pt.y) × scale`, using the
 /// screen under the point (x half-open on the right, y half-open at the bottom, since Cocoa's y grows
 /// upward), else the nearest screen. Returns the point unchanged if no screens are known.
-fn point_to_physical(screens: &[ScreenMap], x: f64, y: f64) -> (f64, f64) {
-    let dist = |s: &ScreenMap| {
-        let dx = (s.min_x - x).max(x - s.max_x).max(0.0);
-        let dy = (s.min_y - y).max(y - s.max_y).max(0.0);
+fn point_to_physical(screens: &[Placed], x: f64, y: f64) -> (f64, f64) {
+    // (min_x, min_y, max_x, max_y) of a screen's frame in points.
+    let bounds = |p: &Placed| (p.ns.frame.0, p.ns.frame.1, p.ns.frame.0 + p.ns.frame.2, p.ns.frame.1 + p.ns.frame.3);
+    let dist = |p: &Placed| {
+        let (min_x, min_y, max_x, max_y) = bounds(p);
+        let dx = (min_x - x).max(x - max_x).max(0.0);
+        let dy = (min_y - y).max(y - max_y).max(0.0);
         dx * dx + dy * dy
     };
     let screen = screens.iter()
-        .find(|s| x >= s.min_x && x < s.max_x && y > s.min_y && y <= s.max_y)
+        .find(|p| { let (min_x, min_y, max_x, max_y) = bounds(p); x >= min_x && x < max_x && y > min_y && y <= max_y })
         .or_else(|| screens.iter().min_by(|a, b| dist(a).total_cmp(&dist(b))));
     match screen {
-        Some(s) => (s.origin_x + (x - s.min_x) * s.scale, s.origin_y + (s.max_y - y) * s.scale),
+        Some(p) => {
+            let (min_x, _, _, max_y) = bounds(p);
+            (p.screen.frame.x as f64 + (x - min_x) * p.ns.scale, p.screen.frame.y as f64 + (max_y - y) * p.ns.scale)
+        }
         None => (x, y),
     }
 }
 
 /// Converts a Cocoa screen point (e.g. `NSEvent::mouseLocation()`) to physical px in Tauri's monitor space.
-/// Safe to call from any thread; it only reads the screen cache.
+/// Safe to call from any thread; it only reads the screen cache owned by `screens`.
 pub(crate) fn to_physical(pt: NSPoint) -> (f64, f64) {
-    point_to_physical(&SCREENS.read().unwrap_or_else(|e| e.into_inner()), pt.x, pt.y)
+    screens::with_cache(|s| point_to_physical(s, pt.x, pt.y))
 }
 
 /// Height in points of the primary screen (the first one), if the cache has been filled.
 pub(crate) fn primary_height() -> Option<f64> {
-    SCREENS.read().unwrap_or_else(|e| e.into_inner()).first().map(|s| s.max_y - s.min_y)
-}
-
-fn refresh_screens(mtm: MainThreadMarker) {
-    let raw: Vec<_> = crate::screens::ns_screens(mtm).iter()
-        .map(|s| (s.frame.0, s.frame.1, s.frame.2, s.frame.3, s.scale)).collect();
-    let mapped = map_screens(&raw);
-    diag::log(format!("screens: {}", mapped.iter().map(|s| format!(
-        "[pt x={} y={} w={} h={} scale={} -> px x={} y={}]",
-        s.min_x, s.min_y, s.max_x - s.min_x, s.max_y - s.min_y, s.scale, s.origin_x, s.origin_y)).collect::<Vec<_>>().join(" ")));
-    *SCREENS.write().unwrap_or_else(|e| e.into_inner()) = mapped;
-}
-
-/// Fills the screen cache and keeps it current. Idempotent; must run on the main thread.
-/// Anything that calls `to_physical` without `start()` (Task 9) should call this first.
-pub(crate) fn watch_screens(mtm: MainThreadMarker) {
-    SCREEN_OBSERVER.with(|o| {
-        if o.borrow().is_some() { return; }
-        let block = RcBlock::new(|_: NonNull<NSNotification>| {
-            // Posted on the main thread.
-            if let Some(mtm) = MainThreadMarker::new() { refresh_screens(mtm); }
-        });
-        // SAFETY: valid name, no object filter, delivered on the posting (main) thread.
-        let token = unsafe {
-            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-                Some(NSApplicationDidChangeScreenParametersNotification), None, None, &block)
-        };
-        *o.borrow_mut() = Some(token);
-    });
-    refresh_screens(mtm);
+    screens::with_cache(|s| s.first().map(|p| p.ns.frame.3))
 }
 
 /// `kCGWindowLayer` of a window, or None if the window is gone.
@@ -188,7 +143,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let app2 = app.clone();
     main_thread::run_sync(app, move || -> Result<(), String> {
         let mtm = MainThreadMarker::new().ok_or_else(|| "not on the main thread".to_string())?;
-        watch_screens(mtm);
+        screens::watch(mtm);
         if MONITOR.with(|m| m.borrow().is_some()) { return Ok(()); }
         let state = Rc::new(PointerState::new(app2));
         // LeftMouseUp too, so `down` goes back to false on release without waiting for the next move.
@@ -234,15 +189,21 @@ mod tests {
     use super::*;
 
     // Primary 1440x900 @2x at the origin; a 1920x1080 @1x screen to its right, bottoms aligned.
-    fn two_screens() -> Vec<ScreenMap> {
-        map_screens(&[(0.0, 0.0, 1440.0, 900.0, 2.0), (1440.0, 0.0, 1920.0, 1080.0, 1.0)])
+    fn placed(screens: &[(f64, f64, f64, f64, f64)]) -> Vec<Placed> {
+        let ns: Vec<_> = screens.iter().enumerate().map(|(i, &(x, y, w, h, scale))|
+            crate::screens::NsScreen { id: i as u32, frame: (x, y, w, h), visible: (x, y, w, h), scale }).collect();
+        screens::place(&ns)
     }
+    fn two_screens() -> Vec<Placed> {
+        placed(&[(0.0, 0.0, 1440.0, 900.0, 2.0), (1440.0, 0.0, 1920.0, 1080.0, 1.0)])
+    }
+    fn origin(p: &Placed) -> (f64, f64) { (p.screen.frame.x as f64, p.screen.frame.y as f64) }
 
     #[test] fn top_left_corner_is_the_cg_display_origin_times_scale() {
         let s = two_screens();
-        assert_eq!((s[0].origin_x, s[0].origin_y), (0.0, 0.0));
+        assert_eq!(origin(&s[0]), (0.0, 0.0));
         // The taller screen reaches 180pt above the primary's top, so its top-left y is -180.
-        assert_eq!((s[1].origin_x, s[1].origin_y), (1440.0, -180.0));
+        assert_eq!(origin(&s[1]), (1440.0, -180.0));
     }
     #[test] fn primary_points_flip_and_scale() {
         let s = two_screens();
@@ -261,8 +222,8 @@ mod tests {
         assert_eq!(point_to_physical(&s, 100.0, 950.0), (200.0, -100.0));
     }
     #[test] fn screen_below_the_primary() {
-        let s = map_screens(&[(0.0, 0.0, 1440.0, 900.0, 2.0), (0.0, -1080.0, 1920.0, 1080.0, 1.0)]);
-        assert_eq!((s[1].origin_x, s[1].origin_y), (0.0, 900.0));
+        let s = placed(&[(0.0, 0.0, 1440.0, 900.0, 2.0), (0.0, -1080.0, 1920.0, 1080.0, 1.0)]);
+        assert_eq!(origin(&s[1]), (0.0, 900.0));
         assert_eq!(point_to_physical(&s, 10.0, -10.0), (10.0, 910.0));
     }
     #[test] fn no_screens_returns_the_point() {

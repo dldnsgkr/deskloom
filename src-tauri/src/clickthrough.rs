@@ -113,7 +113,7 @@ pub fn start(window: WebviewWindow) {
         use tauri::Manager;
         let app = window.app_handle().clone();
         let r = crate::main_thread::run_sync(&app, || {
-            if let Some(mtm) = objc2::MainThreadMarker::new() { crate::input::macos::watch_screens(mtm); }
+            if let Some(mtm) = objc2::MainThreadMarker::new() { crate::screens::watch(mtm); }
         });
         if let Err(e) = r { diag::log(format!("clickthrough: screen watch failed: {e}")); }
     }
