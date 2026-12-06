@@ -77,6 +77,8 @@ if (parsed) {
   const factory = sceneFactories[sceneName];
   const ctx = { requestFrames: tryStart };
   scene = factory ? factory(root, ctx) : placeholder(sceneName);
+  const syncRunning = (): void => scene.setRunning?.(fps > 0 && visible);
+  syncRunning();
   if (fps === 0) drawOnce();
   tryStart();
 
@@ -103,6 +105,7 @@ if (parsed) {
     });
     void listen<{ fps: number }>('lab-fps', ({ payload }) => {
       fps = payload.fps;
+      syncRunning();
       if (fps === 0) { loop.stop(); drawOnce(); return; }
       loop.setMaxFps(fps);
       tryStart();
@@ -110,6 +113,7 @@ if (parsed) {
     void listen<{ label: string; visible: boolean }>('visibility', ({ payload }) => {
       if (payload.label !== win.label) return;
       visible = payload.visible;
+      syncRunning();
       if (!visible) loop.stop(); else tryStart();
     });
     void listen<DesktopPointer>('desktop-pointer', ({ payload }) => scene.pointer?.(payload, toLocal(payload)));
