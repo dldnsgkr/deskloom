@@ -210,6 +210,15 @@ fn reopen_when_host_dies(win: &tauri::WebviewWindow, spec: &LayerSpec, host: Win
 /// `spec.scene` at the current cap (`runstate`; 0: drawn once, then stopped). Watch and click-through drop the window
 /// themselves when it is destroyed.
 pub fn open_layer(app: &AppHandle, spec: &LayerSpec, opts: &AttachOptions) -> Result<(), String> {
+    open_layer_as(app, spec, opts, false)
+}
+
+/// Whether a window whose attach `attached` (true: it worked) is shown. The lab shows a window that
+/// could not be attached, to look at it; the stage does not: it would be a normal-level window over the desktop.
+fn shown_after_attach(attached: bool, strict: bool) -> bool { attached || !strict }
+
+/// `open_layer`; with `strict`, a window that could not be attached is closed instead of shown.
+fn open_layer_as(app: &AppHandle, spec: &LayerSpec, opts: &AttachOptions, strict: bool) -> Result<(), String> {
     let label = spec.label.as_str();
     // The hash is the first value; the page then asks for the cap and listens for `fps-cap`.
     let url = format!("layer.html#scene={}&fps={}", spec.scene, runstate::current());
@@ -220,6 +229,7 @@ pub fn open_layer(app: &AppHandle, spec: &LayerSpec, opts: &AttachOptions) -> Re
     let r = spec.rect;
     diag::log(format!("open {label}: rect x={} y={} w={} h={} (monitor scale {})", r.x, r.y, r.w, r.h, spec.scale));
     place(&win, r, spec.scale)?;
+    let mut attached = true;
     match layers::attach(&win, spec.kind, r, opts) {
         Ok(report) => {
             diag::log(format!("attach {label}: {} {}", report.method, report.detail));
@@ -229,7 +239,12 @@ pub fn open_layer(app: &AppHandle, spec: &LayerSpec, opts: &AttachOptions) -> Re
             }
             diag::record_attach(report);
         }
-        Err(e) => diag::log(format!("attach {label} failed: {e}")),
+        Err(e) => { attached = false; diag::log(format!("attach {label} failed: {e}")); }
+    }
+    if !shown_after_attach(attached, strict) {
+        diag::log(format!("{label}: not attached to the desktop; closing it instead of showing it"));
+        let _ = win.destroy();
+        return Err(format!("{label}: could not be attached to the desktop"));
     }
     // Before show(), so the first occlusion report (hidden -> visible) is not missed.
     if let Err(e) = watch::track(&win) { diag::log(format!("watch {label} failed: {e}")); }
@@ -351,7 +366,7 @@ async fn sync_once(app: &AppHandle) -> Result<(), String> {
     mark_closing(|l| to_open.iter().any(|s| s.label.as_str() == l));
     let opts = AttachOptions { win_widget_host: WinWidgetHost::Bottom };
     for spec in &to_open {
-        match open_layer(app, spec, &opts) {
+        match open_layer_as(app, spec, &opts, true) {
             Ok(()) => lock(&OPENED).push(spec.clone()),
             Err(e) => errors.push(e),
         }
@@ -392,6 +407,11 @@ mod tests {
              screen(2, r(-1920, 0, 1920, 1080), r(-1920, 0, 1920, 1080), 1.0, false)]
     }
     fn labels(l: &[LayerSpec]) -> Vec<&str> { l.iter().map(|x| x.label.as_str()).collect() }
+
+    #[test] fn only_the_lab_shows_a_window_that_could_not_be_attached() {
+        assert!(shown_after_attach(true, true)); assert!(shown_after_attach(true, false));
+        assert!(shown_after_attach(false, false)); assert!(!shown_after_attach(false, true));
+    }
 
     #[test] fn default_state_on_two_screens() {
         let l = plan_layers(&two_screens(), &StageState::default(), &Settings::default(), &ALL);
