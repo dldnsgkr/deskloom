@@ -9,14 +9,11 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-#[allow(dead_code)]
 pub const SETTINGS_FILE: &str = "settings.json";
-#[allow(dead_code)]
 pub const STATE_FILE: &str = "state.json";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct Settings {
     pub version: u32,
     pub autostart: bool,
@@ -29,7 +26,6 @@ impl Default for Settings {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-#[allow(dead_code)]
 pub enum Background {
     Reactive { id: String },
     Still { id: String },
@@ -38,7 +34,6 @@ pub enum Background {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct StageState {
     pub version: u32,
     pub background: Background,
@@ -58,7 +53,6 @@ pub const CURRENT_VERSION: u32 = 1;
 /// A file that is not valid JSON, or does not fit the shape of this version, is moved to
 /// `<name>.bad`. A file written by a newer build (greater `version`) is left untouched even
 /// when this build cannot read it.
-#[allow(dead_code)] // first caller arrives with the stage startup
 pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
     let path = dir.join(name);
     let bytes = match fs::read(&path) {

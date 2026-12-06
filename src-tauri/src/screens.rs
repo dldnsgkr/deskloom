@@ -10,7 +10,6 @@ use tauri::AppHandle;
 /// One display. `frame` and `work` are physical px in the space Tauri uses for monitor positions
 /// (origin at the primary screen's top-left, y down). `work` leaves out the menu bar, Dock and taskbar.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)] // `id` and `primary` are read by the stage and visibility tasks
 pub struct Screen { pub id: u32, pub frame: Rect, pub work: Rect, pub scale: f64, pub primary: bool }
 
 /// One NSScreen in Cocoa space: points, origin at the primary screen's bottom-left, y up.
@@ -212,7 +211,6 @@ pub fn list(app: &AppHandle) -> Vec<Screen> {
 
 /// Calls `f` once after the screen layout changed and stayed unchanged for 500 ms.
 /// May be called any number of times; all callbacks share one observer.
-#[allow(dead_code)] // the stage and visibility tasks register callbacks
 pub fn on_change(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
     CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(f));
     #[cfg(target_os = "macos")]
